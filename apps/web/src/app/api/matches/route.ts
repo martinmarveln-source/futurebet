@@ -3,6 +3,7 @@ import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
 import { computeIntelligence } from "@/utils/intelligenceEngine";
 import { getRecommendedMarket, parsePredictedScore, getOddsForRecommendation } from "@/utils/pickEngine";
+import { getMatchesCacheVersion, parseFtScore } from "@/lib/settlement";
 
 /* -------------------------------------------------------------------------- */
 /*                                  CACHE                                     */
@@ -12,8 +13,8 @@ const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
 const LOOKBACK_DAYS = 7; // Bounded rolling window for ?all=true (older matches use /archive)
 
 const matchesCache = {
-  upcoming: { payload: null, timestamp: 0, inflight: null },
-  all: { payload: null, timestamp: 0, inflight: null },
+  upcoming: { payload: null, timestamp: 0, version: -1, inflight: null },
+  all: { payload: null, timestamp: 0, version: -1, inflight: null },
 };
 
 /* -------------------------------------------------------------------------- */
@@ -801,6 +802,14 @@ function validateExportPermission(access, type) {
 /*                              MATCHES FETCHING                              */
 /* -------------------------------------------------------------------------- */
 
+function cleanFtScoreString(val) {
+  const parsed = parseFtScore(val);
+  if (parsed) return parsed.raw;
+  const s = String(val ?? "").trim();
+  if (!s || s === "#N/A") return "";
+  return "";
+}
+
 async function fetchMatchesFromDb(includeAll = false) {
   const today = new Date().toISOString().split("T")[0];
 
@@ -811,19 +820,30 @@ async function fetchMatchesFromDb(includeAll = false) {
     const fromDate = lookback.toISOString().split("T")[0];
 
     rows = await sql`
-      SELECT raw_data FROM matches_cache
+      SELECT ft_score, raw_data FROM matches_cache
       WHERE match_date >= ${fromDate}
       ORDER BY match_date ASC, match_time ASC
     `;
   } else {
     rows = await sql`
-      SELECT raw_data FROM matches_cache
+      SELECT ft_score, raw_data FROM matches_cache
       WHERE match_date >= ${today}
       ORDER BY match_date ASC, match_time ASC
     `;
   }
 
-  return rows.map((r) => r.raw_data);
+  return rows.map((r) => {
+    const raw = r.raw_data && typeof r.raw_data === "object" ? { ...r.raw_data } : {};
+    const bestFt =
+      cleanFtScoreString(r.ft_score) ||
+      cleanFtScoreString(raw.ftScore) ||
+      cleanFtScoreString(raw.ft_score);
+    if (bestFt) {
+      raw.ftScore = bestFt;
+      raw.ft_score = bestFt;
+    }
+    return raw;
+  });
 }
 
 const COLUMN_ENTRIES = Object.entries(COLUMNS);
@@ -1244,16 +1264,23 @@ async function getCachedMatchesPayload(includeAll = false, forceRefresh = false)
   const cacheKey = includeAll ? "all" : "upcoming";
   const entry = matchesCache[cacheKey];
   const now = Date.now();
+  const currentVersion = getMatchesCacheVersion();
 
-  if (!forceRefresh && entry.payload && now - entry.timestamp < CACHE_DURATION) {
+  if (
+    !forceRefresh &&
+    entry.payload &&
+    entry.version === currentVersion &&
+    now - entry.timestamp < CACHE_DURATION
+  ) {
     return entry.payload;
   }
 
-  if (!forceRefresh && entry.inflight) {
+  if (!forceRefresh && entry.inflight && entry.version === currentVersion) {
     return entry.inflight;
   }
 
   const promise = (async () => {
+    const fetchVersion = getMatchesCacheVersion();
     const base = await fetchMatchesFromSheet(includeAll);
 
     const enrichedMatches = base.matches.map((m) => {
@@ -1280,6 +1307,7 @@ async function getCachedMatchesPayload(includeAll = false, forceRefresh = false)
     if (enrichedMatches.length > 0) {
       entry.payload = payload;
       entry.timestamp = Date.now();
+      entry.version = fetchVersion;
     }
     return payload;
   })();

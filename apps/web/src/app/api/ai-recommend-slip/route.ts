@@ -7,6 +7,7 @@ import {
   GEMINI_HYDROGEN_MODELS,
   normalizeLegMarketOption,
 } from "@/lib/gemini";
+import { analyzeMatchOutliers } from "@/utils/outlierEngine";
 
 interface RecommendConfig {
   minMatches: number;
@@ -58,12 +59,14 @@ function getAllInRangeMarkets(r: any, minOdds: number, maxOdds: number): Candida
     { market: "BTTS", option: "No", odds: Number(r.bttsNoOdds), prob: ng },
   ];
 
+  const outlier = analyzeMatchOutliers(r);
   const valid: CandidateMarketPick[] = [];
   for (const item of rawOptions) {
     if (!Number.isFinite(item.odds) || item.odds <= 1.01) continue;
     if (item.odds < minOdds || item.odds > maxOdds) continue;
-    const probPct = Math.max(0, Math.min(95, Math.round(item.prob || 50)));
-    const evPct = Number((((probPct / 100) * item.odds - 1) * 100).toFixed(1));
+    const adj = outlier.getMarketAdjustment(item.market, item.option);
+    const probPct = Math.max(5, Math.min(96, Math.round((item.prob || 50) + adj.probDelta * 0.6)));
+    const evPct = Number((((probPct / 100) * item.odds - 1) * 100 - (adj.isTrap ? 6 : 0)).toFixed(1));
     valid.push({
       market: item.market,
       option: item.option,

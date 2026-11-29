@@ -6,6 +6,7 @@ import {
   GEMINI_HYDROGEN_MODELS,
   normalizeLegMarketOption,
 } from "@/lib/gemini";
+import { analyzeMatchOutliers } from "@/utils/outlierEngine";
 
 interface LegQuantMetrics {
   legIndex: number;
@@ -39,6 +40,9 @@ function toPct(val: any): number | null {
 function resolveModelProbForMarket(m: any, market: string, option: string): number {
   const mkt = market.toLowerCase();
   const opt = option.toLowerCase();
+  const outlier = analyzeMatchOutliers(m);
+  const adj = outlier.getMarketAdjustment(market, option);
+  const applyOutlier = (base: number) => Math.max(5, Math.min(96, Math.round(base + adj.probDelta * 0.55)));
 
   const hw = toPct(m.homeWin) ?? 0;
   const dr = toPct(m.draw) ?? 0;
@@ -49,28 +53,28 @@ function resolveModelProbForMarket(m: any, market: string, option: string): numb
   const un25 = toPct(m.un25) ?? (ov25 > 0 ? 100 - ov25 : 0);
 
   if (mkt.includes("double") || opt.includes("1x") || opt.includes("x2") || opt.includes("12")) {
-    if ((opt.includes("1x") || opt.includes("home or draw")) && hw + dr > 0) return Math.min(95, hw + dr);
-    if ((opt.includes("x2") || opt.includes("away") || opt.includes("draw or away")) && aw + dr > 0) return Math.min(95, aw + dr);
-    if ((opt.includes("12") || (opt.includes("home") && opt.includes("away"))) && hw + aw > 0) return Math.min(95, hw + aw);
+    if ((opt.includes("1x") || opt.includes("home or draw")) && hw + dr > 0) return applyOutlier(Math.min(95, hw + dr));
+    if ((opt.includes("x2") || opt.includes("away") || opt.includes("draw or away")) && aw + dr > 0) return applyOutlier(Math.min(95, aw + dr));
+    if ((opt.includes("12") || (opt.includes("home") && opt.includes("away"))) && hw + aw > 0) return applyOutlier(Math.min(95, hw + aw));
   }
   if (mkt.includes("btts") || mkt.includes("both")) {
-    if (opt.includes("no") && ng > 0) return ng;
-    if (gg > 0) return gg;
+    if (opt.includes("no") && ng > 0) return applyOutlier(ng);
+    if (gg > 0) return applyOutlier(gg);
   }
   if (mkt.includes("2.5") || opt.includes("2.5")) {
-    if (opt.includes("under") && un25 > 0) return un25;
-    if (ov25 > 0) return ov25;
+    if (opt.includes("under") && un25 > 0) return applyOutlier(un25);
+    if (ov25 > 0) return applyOutlier(ov25);
   }
   if ((mkt.includes("1.5") || opt.includes("1.5")) && ov25 > 0) {
-    return opt.includes("over") ? Math.min(92, Math.round(ov25 + 22)) : Math.max(15, Math.round(100 - (ov25 + 22)));
+    return applyOutlier(opt.includes("over") ? Math.min(92, Math.round(ov25 + 22)) : Math.max(15, Math.round(100 - (ov25 + 22))));
   }
   if (mkt.includes("1x2") || mkt.includes("result")) {
-    if (opt.includes("home") && hw > 0) return hw;
-    if (opt.includes("away") && aw > 0) return aw;
-    if (opt.includes("draw") && dr > 0) return dr;
+    if (opt.includes("home") && hw > 0) return applyOutlier(hw);
+    if (opt.includes("away") && aw > 0) return applyOutlier(aw);
+    if (opt.includes("draw") && dr > 0) return applyOutlier(dr);
   }
 
-  return toPct(m.chance) ?? 55;
+  return applyOutlier(toPct(m.chance) ?? 55);
 }
 
 function buildDeterministicAudit(matches: any[], teamStatsMap: Map<string, any>) {

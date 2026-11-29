@@ -19,12 +19,13 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import useBetslipStore from "@/store/betslipStore";
+import { formatSlipMarketLabel } from "@/utils/matchUtils";
 
 const QUICK_PROMPTS = [
   {
     label: "Today's Top Value Picks",
     prompt:
-      "Scan today's cached matches and rank the top 5 high-probability, positive-value fixtures using league table positions, recent form, goals/g, and H2H.",
+      "Scan today's cached matches and rank the top 5 high-probability, positive-value fixtures using league table positions, recent form, goals/g, outlier signals, and H2H.",
   },
   {
     label: "Audit Current BetSlip",
@@ -34,7 +35,7 @@ const QUICK_PROMPTS = [
   {
     label: "O2.5 & BTTS Screener",
     prompt:
-      "Identify the best Over 2.5 Goals and BTTS Yes opportunities in today's schedule backed by scoring/conceding rates.",
+      "Identify the best Over 2.5 Goals and BTTS Yes opportunities in today's schedule backed by scoring/conceding rates and outliers.",
   },
   {
     label: "VIP & Multi-Bet Summary",
@@ -43,8 +44,15 @@ const QUICK_PROMPTS = [
   },
 ];
 
+function stripStrayMarkdown(text) {
+  return String(text || "")
+    .replace(/\*\*\s*$/g, "")
+    .replace(/^\s*\*\*(?![^*]+\*\*)/g, "");
+}
+
 function renderInlineFormatting(line, keyPrefix) {
-  const parts = String(line || "").split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const cleaned = stripStrayMarkdown(line);
+  const parts = cleaned.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
@@ -63,8 +71,22 @@ function renderInlineFormatting(line, keyPrefix) {
         </code>
       );
     }
-    return <React.Fragment key={`${keyPrefix}-t-${idx}`}>{part}</React.Fragment>;
+    return <React.Fragment key={`${keyPrefix}-t-${idx}`}>{part.replace(/\*\*/g, "")}</React.Fragment>;
   });
+}
+
+function parseTableRow(line) {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+function isTableSeparatorRow(line) {
+  const trimmed = line.trim();
+  return /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed) && trimmed.includes("-");
 }
 
 function FormattedBotMessage({ content, darkMode }) {
@@ -72,6 +94,7 @@ function FormattedBotMessage({ content, darkMode }) {
   const elements = [];
   let listItems = [];
   let listOrdered = false;
+  let i = 0;
 
   const flushList = (keySuffix) => {
     if (listItems.length === 0) return;
@@ -79,7 +102,7 @@ function FormattedBotMessage({ content, darkMode }) {
     elements.push(
       <Tag
         key={`list-${keySuffix}`}
-        className={`my-1.5 pl-4 space-y-1 text-xs leading-relaxed ${
+        className={`my-2 pl-4 space-y-1.5 text-xs leading-relaxed ${
           listOrdered ? "list-decimal" : "list-disc"
         }`}
       >
@@ -93,56 +116,154 @@ function FormattedBotMessage({ content, darkMode }) {
     listItems = [];
   };
 
-  lines.forEach((rawLine, index) => {
+  while (i < lines.length) {
+    const rawLine = lines[i];
     const trimmed = rawLine.trim();
+
     if (!trimmed) {
-      flushList(`empty-${index}`);
-      return;
+      flushList(`empty-${i}`);
+      i++;
+      continue;
     }
 
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (headingMatch) {
-      flushList(`h-${index}`);
+    // Markdown table block
+    if (
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      isTableSeparatorRow(lines[i + 1])
+    ) {
+      flushList(`tbl-${i}`);
+      const headers = parseTableRow(trimmed);
+      const rows = [];
+      let rIdx = i + 2;
+      while (rIdx < lines.length && lines[rIdx].trim().includes("|")) {
+        rows.push(parseTableRow(lines[rIdx]));
+        rIdx++;
+      }
+
       elements.push(
         <div
-          key={`h-${index}`}
-          className={`mt-2.5 mb-1 text-xs font-bold tracking-wide uppercase ${
-            darkMode ? "text-emerald-300" : "text-emerald-700"
+          key={`table-${i}`}
+          className={`my-2.5 overflow-x-auto rounded-lg border ${
+            darkMode ? "border-slate-800 bg-slate-950/60" : "border-slate-200 bg-white"
           }`}
         >
-          {renderInlineFormatting(headingMatch[2], `ht-${index}`)}
+          <table className="w-full text-left text-[11px] border-collapse">
+            <thead>
+              <tr
+                className={`border-b text-[10px] font-bold uppercase tracking-wider ${
+                  darkMode
+                    ? "bg-slate-900/90 border-slate-800 text-slate-300"
+                    : "bg-slate-100 border-slate-200 text-slate-700"
+                }`}
+              >
+                {headers.map((h, hi) => (
+                  <th key={hi} className="px-2.5 py-2 whitespace-nowrap">
+                    {renderInlineFormatting(h.replace(/\*\*/g, ""), `th-${i}-${hi}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
+              {rows.map((cells, ri) => (
+                <tr
+                  key={ri}
+                  className={
+                    darkMode
+                      ? ri % 2 === 0
+                        ? "bg-transparent"
+                        : "bg-slate-900/35"
+                      : ri % 2 === 0
+                      ? "bg-white"
+                      : "bg-slate-50/70"
+                  }
+                >
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-2.5 py-1.5 align-top whitespace-nowrap">
+                      {renderInlineFormatting(cells[ci] || "—", `td-${i}-${ri}-${ci}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       );
-      return;
+
+      i = rIdx;
+      continue;
     }
 
+    // Section heading (strips outer # and bold ** markers cleanly)
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList(`h-${i}`);
+      const cleanTitle = headingMatch[2].replace(/\*\*/g, "").replace(/__/g, "").trim();
+      if (cleanTitle.toLowerCase() === "futurebet admin intelligence report") {
+        i++;
+        continue;
+      }
+      elements.push(
+        <div
+          key={`h-${i}`}
+          className={`mt-3 mb-1.5 pb-1 border-b text-[11px] font-extrabold tracking-wider uppercase ${
+            darkMode
+              ? "text-emerald-300 border-slate-800"
+              : "text-emerald-800 border-slate-200"
+          }`}
+        >
+          {cleanTitle}
+        </div>
+      );
+      i++;
+      continue;
+    }
+
+    // Divider line
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      flushList(`hr-${i}`);
+      elements.push(
+        <hr
+          key={`hr-${i}`}
+          className={`my-2 ${darkMode ? "border-slate-800" : "border-slate-200"}`}
+        />
+      );
+      i++;
+      continue;
+    }
+
+    // Bullet item
     const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (bulletMatch) {
       if (listItems.length > 0 && listOrdered) {
-        flushList(`switch-ul-${index}`);
+        flushList(`switch-ul-${i}`);
       }
       listOrdered = false;
       listItems.push(bulletMatch[1]);
-      return;
+      i++;
+      continue;
     }
 
+    // Numbered item
     const numMatch = trimmed.match(/^\d+\.\s+(.+)$/);
     if (numMatch) {
       if (listItems.length > 0 && !listOrdered) {
-        flushList(`switch-ol-${index}`);
+        flushList(`switch-ol-${i}`);
       }
       listOrdered = true;
       listItems.push(numMatch[1]);
-      return;
+      i++;
+      continue;
     }
 
-    flushList(`p-${index}`);
+    flushList(`p-${i}`);
     elements.push(
-      <p key={`p-${index}`} className="text-xs leading-relaxed my-1">
-        {renderInlineFormatting(trimmed, `pt-${index}`)}
+      <p key={`p-${i}`} className="text-xs leading-relaxed my-1.5">
+        {renderInlineFormatting(trimmed, `pt-${i}`)}
       </p>
     );
-  });
+    i++;
+  }
 
   flushList("end");
   return <div className="space-y-0.5">{elements}</div>;
@@ -611,29 +732,46 @@ export default function AdminBotDrawer({ show, onClose, darkMode }) {
                 </div>
               )}
 
-              {messages.map((msg) => {
+              {messages.map((msg, msgIdx) => {
                 const isUser = msg.role === "user";
+                let parsedMeta = msg.metadata;
+                if (typeof parsedMeta === "string") {
+                  try {
+                    parsedMeta = JSON.parse(parsedMeta);
+                  } catch {
+                    parsedMeta = null;
+                  }
+                }
+                const isLastMessage = msgIdx === messages.length - 1;
+                const msgFixtures =
+                  Array.isArray(parsedMeta?.suggestedFixtures) &&
+                  parsedMeta.suggestedFixtures.length > 0
+                    ? parsedMeta.suggestedFixtures
+                    : !isUser && isLastMessage && latestFixtures.length > 0
+                    ? latestFixtures
+                    : [];
+
                 return (
                   <div
                     key={msg.id}
                     className={`flex ${isUser ? "justify-end" : "justify-start"}`}
                   >
                     <div
-                      className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 ${
+                      className={`max-w-[92%] rounded-2xl px-4 py-3 ${
                         isUser
                           ? "bg-emerald-600 text-white rounded-br-sm"
                           : darkMode
-                          ? "bg-slate-900 border border-slate-800 text-slate-100 rounded-bl-sm"
-                          : "bg-slate-100 border border-slate-200 text-slate-900 rounded-bl-sm"
+                          ? "bg-slate-900 border border-slate-800 text-slate-100 rounded-bl-sm shadow-sm"
+                          : "bg-slate-50 border border-slate-200 text-slate-900 rounded-bl-sm shadow-sm"
                       }`}
                     >
                       {!isUser && (
-                        <div className="flex items-center justify-between gap-3 mb-1.5 pb-1 border-b border-current/10">
-                          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider opacity-75">
-                            <Bot className="h-3 w-3 text-emerald-500" />
-                            <span>FutureBet Bot</span>
+                        <div className="flex items-center justify-between gap-3 mb-2 pb-1.5 border-b border-current/10">
+                          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider opacity-80">
+                            <Bot className="h-3.5 w-3.5 text-emerald-500" />
+                            <span>FutureBet Analyst</span>
                             {msg.model_used && (
-                              <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-500 normal-case">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 normal-case font-mono text-[10px]">
                                 {msg.model_used}
                               </span>
                             )}
@@ -642,12 +780,12 @@ export default function AdminBotDrawer({ show, onClose, darkMode }) {
                             type="button"
                             onClick={() => handleCopy(msg.id, msg.content)}
                             className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 transition"
-                            title="Copy response"
+                            title="Copy brief"
                           >
                             {copiedMsgId === msg.id ? (
-                              <Check className="h-3 w-3 text-emerald-500" />
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
                             ) : (
-                              <Copy className="h-3 w-3 opacity-60" />
+                              <Copy className="h-3.5 w-3.5 opacity-60" />
                             )}
                           </button>
                         </div>
@@ -662,6 +800,86 @@ export default function AdminBotDrawer({ show, onClose, darkMode }) {
                           content={msg.content}
                           darkMode={darkMode}
                         />
+                      )}
+
+                      {/* Per-Match BetSlip Quick-Add Actions */}
+                      {!isUser && msgFixtures.length > 0 && (
+                        <div
+                          className={`mt-3 pt-2.5 border-t ${
+                            darkMode ? "border-slate-800" : "border-slate-200"
+                          }`}
+                        >
+                          <div className="text-[10px] font-bold uppercase tracking-wider opacity-70 mb-2">
+                            Suggested Matches — Add to BetSlip ({msgFixtures.length})
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {msgFixtures.map((fx, i) => {
+                              const alreadyInSlip = betslipMatches.some(
+                                (m) => m.match === fx.match
+                              );
+                              const marketLabel = formatSlipMarketLabel(
+                                fx.selectedMarket || "1X2",
+                                fx.selectedOption || fx.guide || "Home"
+                              );
+                              const oddsNum = Number(fx.odds);
+                              return (
+                                <div
+                                  key={`${msg.id}-fx-${fx.match}-${i}`}
+                                  className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs ${
+                                    darkMode
+                                      ? "bg-slate-950/75 border-slate-800"
+                                      : "bg-white border-slate-200"
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-semibold truncate text-[11px]">
+                                      {fx.match}
+                                    </div>
+                                    <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[10px]">
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 font-semibold">
+                                        {marketLabel}
+                                      </span>
+                                      {Number.isFinite(oddsNum) && oddsNum > 1 && (
+                                        <span className="font-mono font-semibold opacity-80">
+                                          @ {oddsNum.toFixed(2)}
+                                        </span>
+                                      )}
+                                      {Number(fx.chance) > 0 && (
+                                        <span className="opacity-65">
+                                          • {Math.round(Number(fx.chance))}%
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] opacity-60 truncate mt-0.5">
+                                      {fx.league || "League"} • {fx.date || ""}{" "}
+                                      {fx.time || ""}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={alreadyInSlip}
+                                    onClick={() => handleAddSuggestedFixture(fx)}
+                                    className={`shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition ${
+                                      alreadyInSlip
+                                        ? "bg-emerald-500/15 text-emerald-500 cursor-default"
+                                        : "bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs"
+                                    }`}
+                                  >
+                                    {alreadyInSlip ? (
+                                      <>
+                                        <Check className="h-3 w-3" /> In Slip
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Plus className="h-3 w-3" /> Add
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -679,66 +897,6 @@ export default function AdminBotDrawer({ show, onClose, darkMode }) {
                   >
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-500" />
                     <span>Querying match intelligence cache &amp; reasoning...</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Suggested Fixtures Strip */}
-              {latestFixtures.length > 0 && !isSending && (
-                <div
-                  className={`p-3 rounded-xl border ${
-                    darkMode
-                      ? "bg-slate-900/60 border-slate-800"
-                      : "bg-slate-50 border-slate-200"
-                  }`}
-                >
-                  <div className="text-[11px] font-semibold uppercase tracking-wider opacity-70 mb-2">
-                    Referenced Fixtures ({latestFixtures.length})
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {latestFixtures.slice(0, 6).map((fx, i) => {
-                      const alreadyInSlip = betslipMatches.some(
-                        (m) => m.match === fx.match
-                      );
-                      return (
-                        <div
-                          key={`${fx.match}-${i}`}
-                          className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-xs ${
-                            darkMode
-                              ? "bg-slate-950/70 border-slate-800"
-                              : "bg-white border-slate-200"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="font-semibold truncate">{fx.match}</div>
-                            <div className="text-[10px] opacity-70 truncate">
-                              {fx.league || "League"} • {fx.date || ""}{" "}
-                              {fx.time || ""}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={alreadyInSlip}
-                            onClick={() => handleAddSuggestedFixture(fx)}
-                            className={`shrink-0 px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 transition ${
-                              alreadyInSlip
-                                ? "bg-emerald-500/15 text-emerald-500 cursor-default"
-                                : "bg-emerald-600 hover:bg-emerald-500 text-white"
-                            }`}
-                          >
-                            {alreadyInSlip ? (
-                              <>
-                                <Check className="h-3 w-3" /> In Slip
-                              </>
-                            ) : (
-                              <>
-                                <Plus className="h-3 w-3" /> Add
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })}
                   </div>
                 </div>
               )}

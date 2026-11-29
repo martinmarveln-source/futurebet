@@ -1,4 +1,7 @@
 import sql from "@/app/api/utils/sql";
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
+import { getRecommendedMarket, getRealOdds } from "@/utils/pickEngine";
+import { normMatchName, splitTeams, teamsMatch } from "@/lib/settlement";
 
 /**
  * Privacy-safe, read-only database retriever for the Admin FutureBet Bot.
@@ -84,14 +87,17 @@ function formatMatchRow(m: any): string {
   const label = m.match_label || `${m.home_team} - ${m.away_team}`;
   const league = [m.country, m.league].filter(Boolean).join(" • ");
   const ft = m.ft_score ? ` | FT: ${m.ft_score}` : "";
+  const outlier = analyzeMatchOutliers({ ...r, ...m });
+  const boostedChance = boostChanceWithOutliers(m.chance ?? r.chance, { ...r, ...m });
+  const outlierLine = outlier.tags.length > 0 ? `\n  Outlier Signals (${outlier.chanceBoost >= 0 ? "+" : ""}${outlier.chanceBoost}%): ${outlier.tags.join(", ")}` : "";
 
   return `• [${dateStr} ${m.match_time || ""}] ${label} (${league})${ft}
-  Pick: ${m.guide || r.pick || "—"} | Chance: ${pct(m.chance ?? r.chance)} | Rating: ${pct(m.rating ?? r.rating)} | Flag: ${m.flag || r.flag || "—"} | PredScore: ${r.likelyCS || r.cScore || "—"} (${pct(r.scorelineCSPercent || r.modelCSPercent)})
+  Pick: ${m.guide || r.pick || "—"} | Chance: ${pct(boostedChance)} (Base ${pct(m.chance ?? r.chance)}) | Rating: ${pct(m.rating ?? r.rating)} | Flag: ${m.flag || r.flag || "—"} | PredScore: ${r.likelyCS || r.cScore || "—"} (${pct(r.scorelineCSPercent || r.modelCSPercent)})
   1X2 Probs: H ${pct(m.home_win ?? r.homeWin)} / D ${pct(m.draw_prob ?? r.draw)} / A ${pct(m.away_win ?? r.awayWin)} | GG: ${pct(m.gg ?? r.gg)} | O2.5: ${pct(m.ov25 ?? r.ov25)}
   Odds: 1=${numStr(r.homeOdds)} X=${numStr(r.drawOdds)} 2=${numStr(r.awayOdds)} | 1X=${numStr(r.dc1X)} 12=${numStr(r.dc12)} X2=${numStr(r.dcX2)} | O1.5=${numStr(r.o15Odds)} O2.5=${numStr(r.o25Odds)} U2.5=${numStr(r.u25Odds)} O3.5=${numStr(r.o35Odds)} U3.5=${numStr(r.u35Odds)} | BTTS Y=${numStr(r.bttsYesOdds)} N=${numStr(r.bttsNoOdds)}
   Goals & PPG: H(${numStr(r.hgs)} GF, ${numStr(r.hgc)} GA, ${numStr(r.hppg)} PPG, Form ${r.hForm || "—"}, ${r.hPts || 0}pts) | A(${numStr(r.ags)} GF, ${numStr(r.agc)} GA, ${numStr(r.appg)} PPG, Form ${r.aForm || "—"}, ${r.aPts || 0}pts)
   Team Hit Rates: H[BTTS ${pct(r.hBtts)}, O2.5 ${pct(r.hOv2)}, CS ${pct(r.hcs)}, FTS ${pct(r.hfts)}] | A[BTTS ${pct(r.aBtts)}, O2.5 ${pct(r.aOv2)}, CS ${pct(r.acs)}, FTS ${pct(r.afts)}]
-  H2H (${r.H2H_GP || r.h2hGP || "?"}g): H ${r.H2H_H ?? r.h2hH ?? 0}W / ${r.H2H_D ?? r.h2hD ?? 0}D / A ${r.H2H_A ?? r.h2hA ?? 0}W | O2.5 ${pct(r.H2H_OV ?? r.h2hOV)} | BTTS ${pct(r.H2H_GG ?? r.h2hGG)}`;
+  H2H (${r.H2H_GP || r.h2hGP || "?"}g): H ${r.H2H_H ?? r.h2hH ?? 0}W / ${r.H2H_D ?? r.h2hD ?? 0}D / A ${r.H2H_A ?? r.h2hA ?? 0}W | O2.5 ${pct(r.H2H_OV ?? r.h2hOV)} | BTTS ${pct(r.H2H_GG ?? r.h2hGG)}${outlierLine}`;
 }
 
 function formatTeamStatsRow(t: any): string {
@@ -116,6 +122,7 @@ export interface AdminBotContextResult {
     recentSlipsCount: number;
   };
   suggestedFixtures: any[];
+  contextualFixtures: any[];
 }
 
 export async function buildAdminBotContext(
@@ -307,26 +314,57 @@ export async function buildAdminBotContext(
   }
   const allContextualFixtures = Array.from(fixtureMap.values()).slice(0, 50);
 
+  const toClientFixture = (m: any) => {
+    const r = parseMarketStats(m.raw_data);
+    const merged = {
+      ...r,
+      homeWin: m.home_win ?? r.homeWin,
+      draw: m.draw_prob ?? r.draw,
+      awayWin: m.away_win ?? r.awayWin,
+      gg: m.gg ?? r.gg,
+      ng: m.ng ?? r.ng,
+      ov25: m.ov25 ?? r.ov25,
+      un25: m.un25 ?? r.un25,
+      date: String(m.match_date || "").slice(0, 10),
+      time: m.match_time || r.time || "",
+      country: m.country || r.country || "",
+      league: [m.country, m.league].filter(Boolean).join(" - ") || m.league || "",
+      match: m.match_label || `${m.home_team} - ${m.away_team}`,
+      homeTeam: m.home_team,
+      awayTeam: m.away_team,
+      chance: boostChanceWithOutliers(m.chance ?? r.chance, { ...r, ...m }),
+      rating: Number(m.rating ?? r.rating) || 0,
+      guide: m.guide || r.pick || "",
+      ftScore: m.ft_score || r.ftScore || "",
+    };
+
+    const rec = getRecommendedMarket(merged);
+    const selectedMarket = rec?.market || "1X2";
+    const selectedOption = rec?.option || (Number(merged.homeWin) >= Number(merged.awayWin) ? "Home" : "Away");
+    const realOdds = getRealOdds(merged, selectedMarket, selectedOption);
+    const fallbackProb = Math.max(20, Math.min(92, Number(rec?.prob || merged.chance) || 60));
+    const odds =
+      realOdds && realOdds > 1
+        ? realOdds
+        : Number(r.homeOdds) > 1
+        ? Number(Number(r.homeOdds).toFixed(2))
+        : Number((100 / fallbackProb).toFixed(2));
+
+    return {
+      ...merged,
+      selectedMarket,
+      selectedOption,
+      odds,
+      outlierTags: analyzeMatchOutliers(merged).tags,
+    };
+  };
+
+  const contextualFixtures = allContextualFixtures.map(toClientFixture);
+
   // Build lightweight client-safe suggested fixtures (so Admin can 1-click Add to BetSlip)
   const suggestedFixtures = (matchedFixtures.length > 0 ? matchedFixtures : todayFixtures)
     .slice(0, 8)
-    .map((m: any) => {
-      const r = parseMarketStats(m.raw_data);
-      return {
-        ...r,
-        date: String(m.match_date || "").slice(0, 10),
-        time: m.match_time || r.time || "",
-        country: m.country || r.country || "",
-        league: [m.country, m.league].filter(Boolean).join(" - ") || m.league || "",
-        match: m.match_label || `${m.home_team} - ${m.away_team}`,
-        homeTeam: m.home_team,
-        awayTeam: m.away_team,
-        chance: Number(m.chance ?? r.chance) || 0,
-        rating: Number(m.rating ?? r.rating) || 0,
-        guide: m.guide || r.pick || "",
-        ftScore: m.ft_score || r.ftScore || "",
-      };
-    });
+    .map(toClientFixture);
 
   const sb = sandboxRows?.[0] || {};
   const sbTotal = Number(sb.total_graded) || 0;
@@ -407,5 +445,203 @@ export async function buildAdminBotContext(
       recentSlipsCount: curatedSlips.length,
     },
     suggestedFixtures,
+    contextualFixtures,
   };
+}
+
+/**
+ * Strip generic AI filler intros and sloppy stacked heading markup (`### **Title**`)
+ * so Admin Bot responses read cleanly like an institutional trading-desk brief.
+ */
+export function sanitizeBotReplyText(rawText: string): string {
+  let text = String(rawText || "").trim();
+  if (!text) return "";
+
+  // Remove generic AI report header lines like "### **FutureBet Admin Intelligence Report**"
+  const lines = text.split(/\r?\n/);
+  while (lines.length > 0) {
+    const first = lines[0].replace(/[#*_`>\-\s]+/g, " ").trim().toLowerCase();
+    if (
+      first === "futurebet admin intelligence report" ||
+      first === "futurebet intelligence report" ||
+      /^(sure|certainly|here is|here's|below is)\b.*\b(report|analysis|summary|breakdown|list)\b/.test(first)
+    ) {
+      lines.shift();
+      continue;
+    }
+    break;
+  }
+
+  return lines
+    .map((line) => {
+      // Turn "### **Header Text**" into clean "### Header Text"
+      const h = line.match(/^\s*(#{1,4})\s+(.+)$/);
+      if (h) {
+        const cleanHeading = h[2].replace(/\*\*/g, "").replace(/__/g, "").trim();
+        return `${h[1]} ${cleanHeading}`;
+      }
+      return line;
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function inferSelectionFromLine(
+  lineWindow: string,
+  fx: any
+): { selectedMarket: string; selectedOption: string } | null {
+  const s = String(lineWindow || "").toLowerCase();
+  const hName = String(fx.homeTeam || "").toLowerCase().trim();
+  const aName = String(fx.awayTeam || "").toLowerCase().trim();
+
+  // 1. Combo bets (e.g. Home & Over 1.5, 1X & Over 1.5, GG & Over 2.5)
+  if (/(?:\+|&|\band\b)/i.test(s)) {
+    const goalPart = s.includes("3.5")
+      ? s.includes("under")
+        ? "Under 3.5"
+        : "Over 3.5"
+      : s.includes("2.5")
+      ? s.includes("under")
+        ? "Under 2.5"
+        : "Over 2.5"
+      : s.includes("1.5")
+      ? s.includes("under")
+        ? "Under 1.5"
+        : "Over 1.5"
+      : "";
+    if (goalPart) {
+      if (/\b(gg|btts|both teams)\b/.test(s)) {
+        return { selectedMarket: "Combo", selectedOption: `GG & ${goalPart}` };
+      }
+      if (/\b1x\b|home or draw|home win or draw/.test(s)) {
+        return { selectedMarket: "Combo", selectedOption: `1X & ${goalPart}` };
+      }
+      if (/\bx2\b|draw or away|away or draw|away win or draw/.test(s)) {
+        return { selectedMarket: "Combo", selectedOption: `X2 & ${goalPart}` };
+      }
+      if (/\bhome\b|home win/.test(s) || (hName && s.includes(`${hName} win`))) {
+        return { selectedMarket: "Combo", selectedOption: `Home & ${goalPart}` };
+      }
+      if (/\baway\b|away win/.test(s) || (aName && s.includes(`${aName} win`))) {
+        return { selectedMarket: "Combo", selectedOption: `Away & ${goalPart}` };
+      }
+    }
+  }
+
+  // 2. Goals Over/Under lines
+  if (/\b(?:over\s*3\.5|o3\.5|ov\.?\s*3\.5)\b/.test(s)) return { selectedMarket: "Over 3.5", selectedOption: "Yes" };
+  if (/\b(?:under\s*3\.5|u3\.5|un\.?\s*3\.5)\b/.test(s)) return { selectedMarket: "Over 3.5", selectedOption: "No" };
+  if (/\b(?:over\s*2\.5|o2\.5|ov\.?\s*2\.5|ov25)\b/.test(s)) return { selectedMarket: "Over 2.5", selectedOption: "Yes" };
+  if (/\b(?:under\s*2\.5|u2\.5|un\.?\s*2\.5|un25)\b/.test(s)) return { selectedMarket: "Over 2.5", selectedOption: "No" };
+  if (/\b(?:over\s*1\.5|o1\.5|ov\.?\s*1\.5|ov15)\b/.test(s)) return { selectedMarket: "Over 1.5", selectedOption: "Yes" };
+  if (/\b(?:under\s*1\.5|u1\.5|un\.?\s*1\.5|un15)\b/.test(s)) return { selectedMarket: "Over 1.5", selectedOption: "No" };
+  if (/\b(?:over\s*4\.5|o4\.5|ov\.?\s*4\.5)\b/.test(s)) return { selectedMarket: "Over 4.5", selectedOption: "Yes" };
+  if (/\b(?:under\s*4\.5|u4\.5|un\.?\s*4\.5)\b/.test(s)) return { selectedMarket: "Over 4.5", selectedOption: "No" };
+
+  // 3. Double Chance
+  if (/\b(?:dc\s*1x|1x|home\s*or\s*draw|home\s*win\s*or\s*draw)\b/.test(s)) {
+    return { selectedMarket: "Double Chance", selectedOption: "Home or Draw" };
+  }
+  if (/\b(?:dc\s*x2|x2|draw\s*or\s*away|away\s*or\s*draw|away\s*win\s*or\s*draw)\b/.test(s)) {
+    return { selectedMarket: "Double Chance", selectedOption: "Draw or Away" };
+  }
+  if (/\b(?:dc\s*12|12|home\s*or\s*away)\b/.test(s)) {
+    return { selectedMarket: "Double Chance", selectedOption: "Home or Away" };
+  }
+
+  // 4. BTTS
+  if (/\b(?:btts\s*(?:-|–|:)?\s*no|both\s+teams\s+(?:not\s+to\s+score|no)|ng)\b/.test(s)) {
+    return { selectedMarket: "BTTS", selectedOption: "No" };
+  }
+  if (/\b(?:btts\s*(?:-|–|:)?\s*yes|both\s+teams\s+to\s+score|btts|gg)\b/.test(s)) {
+    return { selectedMarket: "BTTS", selectedOption: "Yes" };
+  }
+
+  // 5. 1X2
+  if (/\b(?:home\s*win|1x2\s*(?:-|–|:)?\s*home|home\s*victory)\b/.test(s) || (hName && s.includes(`${hName} win`))) {
+    return { selectedMarket: "1X2", selectedOption: "Home" };
+  }
+  if (/\b(?:away\s*win|1x2\s*(?:-|–|:)?\s*away|away\s*victory)\b/.test(s) || (aName && s.includes(`${aName} win`))) {
+    return { selectedMarket: "1X2", selectedOption: "Away" };
+  }
+  if (/\b(?:1x2\s*(?:-|–|:)?\s*draw|draw\s*outcome|pick:\s*draw)\b/.test(s)) {
+    return { selectedMarket: "1X2", selectedOption: "Draw" };
+  }
+
+  return null;
+}
+
+/**
+ * Scan the AI Bot reply for mentioned fixtures from `fixturePool`, binding each
+ * matched fixture with its recommended market, option, and valid odds so Admin users
+ * can click "+ Add to BetSlip" directly per match.
+ */
+export function extractSuggestedFixturesFromReply(replyText: string, fixturePool: any[]): any[] {
+  if (!replyText || !Array.isArray(fixturePool) || fixturePool.length === 0) return [];
+
+  const lines = String(replyText).split(/\r?\n/);
+  const matched: any[] = [];
+  const seen = new Set<string>();
+
+  const normalizedPool = fixturePool.map((fx) => {
+    const label = String(fx.match || `${fx.homeTeam || ""} - ${fx.awayTeam || ""}`).trim();
+    const parts = splitTeams(label);
+    return {
+      fx,
+      normLabel: normMatchName(label),
+      home: String(fx.homeTeam || parts.home || "").trim(),
+      away: String(fx.awayTeam || parts.away || "").trim(),
+    };
+  });
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line || !line.trim()) continue;
+    const normLine = normMatchName(line);
+    const windowText = `${line} ${lines[i + 1] || ""}`;
+
+    for (const entry of normalizedPool) {
+      const key = entry.normLabel;
+      if (!key || seen.has(key)) continue;
+
+      const directHit = normLine.includes(key);
+      const tokenHit =
+        !directHit &&
+        entry.home.length >= 3 &&
+        entry.away.length >= 3 &&
+        normLine.includes(normMatchName(entry.home)) &&
+        normLine.includes(normMatchName(entry.away)) &&
+        teamsMatch(entry.home, entry.home) &&
+        teamsMatch(entry.away, entry.away);
+
+      if (!directHit && !tokenHit) continue;
+
+      seen.add(key);
+      const inferred = inferSelectionFromLine(windowText, entry.fx);
+      const selectedMarket = inferred?.selectedMarket || entry.fx.selectedMarket || "1X2";
+      const selectedOption = inferred?.selectedOption || entry.fx.selectedOption || "Home";
+
+      const realOdds = getRealOdds(entry.fx, selectedMarket, selectedOption);
+      const lineOddsMatch = windowText.match(/@\s*(\d+(?:\.\d{1,2})?)/);
+      const parsedLineOdds = lineOddsMatch ? Number(lineOddsMatch[1]) : 0;
+      const finalOdds =
+        realOdds && realOdds > 1.01
+          ? realOdds
+          : parsedLineOdds > 1.01 && parsedLineOdds < 50
+          ? Number(parsedLineOdds.toFixed(2))
+          : Number(entry.fx.odds) > 1.01
+          ? Number(Number(entry.fx.odds).toFixed(2))
+          : 1.5;
+
+      matched.push({
+        ...entry.fx,
+        selectedMarket,
+        selectedOption,
+        odds: finalOdds,
+      });
+    }
+  }
+
+  return matched.slice(0, 12);
 }

@@ -2107,8 +2107,15 @@ export default function MatchCard({
   const hTeam = (parts[0] || "Home").trim();
   const aTeam = (parts[1] || "Away").trim();
 
-  const rawFtScore = match?.ft_score || match?.raw_data?.ftScore || match?.ftScore;
-  const globalFtScore = rawFtScore && rawFtScore !== "#N/A" ? rawFtScore : null;
+  const globalFtScore =
+    [
+      match?.ft_score,
+      match?.ftScore,
+      match?.raw_data?.ftScore,
+      match?.raw_data?.ft_score,
+    ]
+      .map((v) => String(v ?? "").trim())
+      .find((s) => /^(\d+)\s*[:\-]\s*(\d+)$/.test(s)) || null;
   const actualMarket = recommended ? recommended.market : (marketText || "");
   const actualSelection = recommended ? recommended.option : (pickText || "");
   const wonStatus = checkIfPickWon(globalFtScore, actualMarket, actualSelection);

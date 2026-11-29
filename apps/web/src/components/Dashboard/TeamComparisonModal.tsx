@@ -2558,11 +2558,44 @@ export default function TeamComparisonModal({
   }, [match.country, match.league]);
 
   const { homePos, awayPos } = React.useMemo(() => {
-    const t = match.table;
-    if (!t) return { homePos: null, awayPos: null };
-    const positions = String(t).split("|");
-    return { homePos: positions[0] || null, awayPos: positions[1] || null };
-  }, [match.table]);
+    const cleanPos = (val) => {
+      const s = String(val ?? "").replace(/[^0-9]/g, "").trim();
+      const n = Number(s);
+      return Number.isFinite(n) && n > 0 ? String(n) : null;
+    };
+
+    const t = match?.table || match?.raw_data?.table;
+    let hPos = cleanPos(match?.homePos ?? match?.raw_data?.homePos);
+    let aPos = cleanPos(match?.awayPos ?? match?.raw_data?.awayPos);
+
+    if (t && String(t).includes("|")) {
+      const positions = String(t).split("|");
+      hPos = hPos || cleanPos(positions[0]);
+      aPos = aPos || cleanPos(positions[1]);
+    }
+
+    // Fallback to live leagueTable row rank when match.table isn't populated
+    if ((!hPos || !aPos) && Array.isArray(leagueTable) && leagueTable.length > 0) {
+      const findRank = (teamName) => {
+        const target = normalizeTeam(teamName);
+        if (!target) return null;
+        let idx = leagueTable.findIndex((row) => normalizeTeam(row?.team) === target);
+        if (idx === -1) {
+          idx = leagueTable.findIndex((row) => {
+            const nt = normalizeTeam(row?.team);
+            return nt && (nt.includes(target) || target.includes(nt));
+          });
+        }
+        if (idx === -1) return null;
+        const row = leagueTable[idx];
+        return cleanPos(row?.sn ?? row?.pos ?? row?.position ?? row?.rank) || String(idx + 1);
+      };
+      if (!hPos) hPos = findRank(homeTeam);
+      if (!aPos) aPos = findRank(awayTeam);
+    }
+
+    return { homePos: hPos, awayPos: aPos };
+  }, [match?.table, match?.raw_data?.table, match?.homePos, match?.awayPos, leagueTable, homeTeam, awayTeam]);
 
   const formatPercent = React.useCallback((value) => {
     if (value === null || value === undefined || value === "") return 0;
@@ -3123,16 +3156,21 @@ export default function TeamComparisonModal({
                 </div>
                 
                 <div className="flex items-center justify-center gap-1.5 mt-1 text-[11px] font-semibold text-slate-400">
-                  {homePos && (
-                    <span className="px-1.5 py-0.5 rounded-md font-mono font-bold text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                      #{homePos}
-                    </span>
-                  )}
-                  {match.hppg ? (
-                    <span className="font-mono text-[10px] text-slate-400">
-                      {safeNum(match.hppg, 0).toFixed(2)} PPG
-                    </span>
-                  ) : null}
+                  <span
+                    className={cx(
+                      "px-2 py-0.5 rounded-md font-mono font-bold text-[10px] border",
+                      homePos
+                        ? "bg-blue-500/15 text-blue-400 border-blue-500/30"
+                        : darkMode
+                        ? "bg-white/5 text-slate-500 border-white/10"
+                        : "bg-slate-100 text-slate-500 border-slate-200"
+                    )}
+                    title="League Table Position"
+                  >
+                    {homePos
+                      ? `Table Pos #${homePos}${leagueTable?.length ? ` / ${leagueTable.length}` : ""}`
+                      : "Table Pos: N/A"}
+                  </span>
                 </div>
 
                 {/* Home Form Pills */}
@@ -3212,16 +3250,21 @@ export default function TeamComparisonModal({
                 </div>
 
                 <div className="flex items-center justify-center gap-1.5 mt-1 text-[11px] font-semibold text-slate-400">
-                  {awayPos && (
-                    <span className="px-1.5 py-0.5 rounded-md font-mono font-bold text-[10px] bg-rose-500/10 text-rose-400 border border-rose-500/20">
-                      #{awayPos}
-                    </span>
-                  )}
-                  {match.appg ? (
-                    <span className="font-mono text-[10px] text-slate-400">
-                      {safeNum(match.appg, 0).toFixed(2)} PPG
-                    </span>
-                  ) : null}
+                  <span
+                    className={cx(
+                      "px-2 py-0.5 rounded-md font-mono font-bold text-[10px] border",
+                      awayPos
+                        ? "bg-rose-500/15 text-rose-400 border-rose-500/30"
+                        : darkMode
+                        ? "bg-white/5 text-slate-500 border-white/10"
+                        : "bg-slate-100 text-slate-500 border-slate-200"
+                    )}
+                    title="League Table Position"
+                  >
+                    {awayPos
+                      ? `Table Pos #${awayPos}${leagueTable?.length ? ` / ${leagueTable.length}` : ""}`
+                      : "Table Pos: N/A"}
+                  </span>
                 </div>
 
                 {/* Away Form Pills */}

@@ -1,6 +1,7 @@
 
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
 
 export const revalidate = 28800; // 8 hours
 export const dynamic = "force-dynamic";
@@ -563,8 +564,10 @@ async function buildPicksData() {
         const match = rows[i].raw_data;
         if (!match) continue;
 
-        const chance = num(match.chance);
-        const rating = num(match.rating);
+        const rawChance = num(match.chance);
+        const outlier = analyzeMatchOutliers(match);
+        const chance = boostChanceWithOutliers(rawChance, match);
+        const rating = Math.min(99, Math.max(0, Math.round(num(match.rating) + outlier.ratingBoost * 0.5)));
         const baseScore = chance * 0.55 + rating * 0.45;
 
         if (chance < 64 || rating < 58 || baseScore < 64) continue;
@@ -593,15 +596,17 @@ async function buildPicksData() {
           awayOdds: num(match.awayOdds),
           o25Odds: num(match.o25Odds),
           u25Odds: num(match.u25Odds),
-          bttsYesOdds: 0,
-          bttsNoOdds: 0,
+          bttsYesOdds: num(match.bttsYesOdds),
+          bttsNoOdds: num(match.bttsNoOdds),
         });
 
         if (!derived) continue;
 
-        const vipScore = Math.round(
-          derived.confidence * 0.52 + rating * 0.28 + chance * 0.2
-        );
+        const mktAdj = outlier.getMarketAdjustment(derived.market, derived.selection);
+        const adjustedConfidence = Math.min(96, Math.max(50, Math.round(derived.confidence + mktAdj.probDelta * 0.6)));
+        const vipScore = Math.min(99, Math.max(0, Math.round(
+          adjustedConfidence * 0.52 + rating * 0.28 + chance * 0.2 + mktAdj.scoreDelta * 0.35 - (mktAdj.isTrap ? 4 : 0)
+        )));
 
         // match label: COL.match key is 'match', matchLabel key is 'matchLabel'
         const matchName = match.matchLabel || match.match || "";
@@ -614,9 +619,10 @@ async function buildPicksData() {
           time: match.time,
           league: `${match.country} • ${match.league}`,
           ...derived,
-          confidence: derived.confidence,
+          confidence: adjustedConfidence,
           rating,
           vipScore,
+          outlierTags: outlier.tags,
           routeLinks,
           raw: match,
         });

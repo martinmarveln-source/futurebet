@@ -1,4 +1,5 @@
 import { marketProb } from "./matchUtils";
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "./outlierEngine";
 
 export function getRealOdds(match: any, market: string, option: string) {
   if (!match || !market || !option) return null;
@@ -288,17 +289,20 @@ export function createCandidate({
   match?: any;
   reasonTag?: string;
 }) {
-  const margin = prob - opposition;
-  
+  const outlier = match ? analyzeMatchOutliers(match) : null;
+  const outlierAdj = outlier ? outlier.getMarketAdjustment(market, option) : { probDelta: 0, scoreDelta: 0, isTrap: false };
+  const boostedProb = Math.round(clamp(prob + outlierAdj.probDelta, 1, 96) * 10) / 10;
+  const margin = boostedProb - opposition;
+
   let edgeScore = 0;
   let realOdds: number | null = null;
   let valueEdge = 0;
-  
+
   if (match) {
     realOdds = getRealOdds(match, market, option);
     if (realOdds && realOdds > 1) {
       const implied = (1 / realOdds) * 100;
-      valueEdge = prob - implied;
+      valueEdge = boostedProb - implied;
       if (valueEdge > 5) edgeScore += 8;
       else if (valueEdge > 0) edgeScore += 4;
       else if (valueEdge < -12) penalty += 8;
@@ -308,19 +312,32 @@ export function createCandidate({
     }
   }
 
-  // Weight probability heavily (0.70) to favor selections that win consistently (75%+ hit rates)
-  const score = prob * 0.70 + clamp(margin, -20, 35) * 0.35 + support - penalty + edgeScore;
-  
+  // Weight probability heavily (0.70) + outlier factor adjustment to favor selections with genuine edge
+  const trapPenalty = outlierAdj.isTrap ? 6 : 0;
+  const score =
+    boostedProb * 0.70 +
+    clamp(margin, -20, 35) * 0.35 +
+    support +
+    outlierAdj.scoreDelta -
+    penalty -
+    trapPenalty +
+    edgeScore;
+
   return {
     market,
     option,
     label,
-    prob,
+    prob: boostedProb,
+    baseProb: prob,
     score: Math.round(score * 10) / 10,
     margin: Math.round(margin),
     realOdds,
     valueEdge: Math.round(valueEdge * 10) / 10,
-    reasonTag,
+    reasonTag: outlier?.isPositiveOutlier && !outlierAdj.isTrap && outlierAdj.scoreDelta >= 3
+      ? `${reasonTag} • Outlier Edge`
+      : reasonTag,
+    outlierTags: outlier?.tags || [],
+    isPositiveOutlier: Boolean(outlier?.isPositiveOutlier),
   };
 }
 

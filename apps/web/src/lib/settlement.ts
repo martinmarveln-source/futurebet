@@ -27,6 +27,29 @@ export interface ScoreLookupIndex {
 export const MISSED_RESULTS_CSV_URL =
   "https://docs.google.com/spreadsheets/d/1FkwBHYn00egVeyKVgI7OBEU96wMmf30v-aLKosFdDok/gviz/tq?tqx=out:csv&sheet=missed_Results";
 
+let matchesCacheVersion = 0;
+let lastSheetMissedSyncAt = 0;
+
+export function getMatchesCacheVersion(): number {
+  return matchesCacheVersion;
+}
+
+export function bumpMatchesCacheVersion(): number {
+  matchesCacheVersion += 1;
+  return matchesCacheVersion;
+}
+
+export function getLagosDateISO(offsetDays = 0): string {
+  const d = new Date();
+  if (offsetDays !== 0) d.setDate(d.getDate() + offsetDays);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Lagos",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
 const TEAM_STOP_WORDS =
   /\b(fc|cf|sc|ac|afc|united|utd|city|town|club|athletic|wanderers|rovers|the|de|la|del|da|do|pr)\b/g;
 
@@ -438,4 +461,205 @@ export function evaluateMarketOutcome(
   }
 
   return "pending";
+}
+
+export interface RawMissedScoreInput {
+  match_date?: unknown;
+  matchDate?: unknown;
+  date?: unknown;
+  home_team?: unknown;
+  homeTeam?: unknown;
+  away_team?: unknown;
+  awayTeam?: unknown;
+  match_label?: unknown;
+  match?: unknown;
+  ft_score?: unknown;
+  ftScore?: unknown;
+  score?: unknown;
+}
+
+/**
+ * Persist finalized FT scores into matches_cache (both scalar ft_score and raw_data JSONB)
+ * plus vip_picks payloads, supporting exact trimmed matches and fuzzy ±1-day team matching.
+ */
+export async function applyMissedScoresToDb(
+  sql: any,
+  records: RawMissedScoreInput[],
+  { forceOverwrite = false }: { forceOverwrite?: boolean } = {}
+): Promise<{ rowsProcessed: number; scoresUpdated: number; skipped: number }> {
+  const validItems: Array<{ md: string; ht: string; at: string; label: string; ft: string }> = [];
+  let skipped = 0;
+
+  for (const r of records || []) {
+    const parsed = parseFtScore(r.ft_score ?? r.ftScore ?? r.score);
+    if (!parsed) {
+      skipped++;
+      continue;
+    }
+
+    const md = toSafeDateISO(r.match_date ?? r.matchDate ?? r.date);
+    let ht = String(r.home_team ?? r.homeTeam ?? "").trim();
+    let at = String(r.away_team ?? r.awayTeam ?? "").trim();
+    const label = String(r.match_label ?? r.match ?? "").trim();
+
+    if ((!ht || !at) && label) {
+      const split = splitTeams(label);
+      ht = ht || split.home;
+      at = at || split.away;
+    }
+
+    if (!md || !ht || !at) {
+      skipped++;
+      continue;
+    }
+
+    validItems.push({
+      md,
+      ht,
+      at,
+      label: label || `${ht} - ${at}`,
+      ft: parsed.raw,
+    });
+  }
+
+  if (validItems.length === 0) {
+    return { rowsProcessed: records?.length || 0, scoresUpdated: 0, skipped };
+  }
+
+  let scoresUpdated = 0;
+  const unmatched: typeof validItems = [];
+
+  for (const item of validItems) {
+    const updated = forceOverwrite
+      ? await sql`
+          UPDATE matches_cache
+          SET
+            ft_score = ${item.ft},
+            raw_data = COALESCE(raw_data, '{}'::jsonb) || jsonb_build_object('ftScore', ${item.ft}::text, 'ft_score', ${item.ft}::text),
+            synced_at = NOW()
+          WHERE match_date = ${item.md}::date
+            AND LOWER(TRIM(home_team)) = LOWER(TRIM(${item.ht}))
+            AND LOWER(TRIM(away_team)) = LOWER(TRIM(${item.at}))
+          RETURNING id
+        `.catch(() => [])
+      : await sql`
+          UPDATE matches_cache
+          SET
+            ft_score = ${item.ft},
+            raw_data = COALESCE(raw_data, '{}'::jsonb) || jsonb_build_object('ftScore', ${item.ft}::text, 'ft_score', ${item.ft}::text),
+            synced_at = NOW()
+          WHERE match_date = ${item.md}::date
+            AND LOWER(TRIM(home_team)) = LOWER(TRIM(${item.ht}))
+            AND LOWER(TRIM(away_team)) = LOWER(TRIM(${item.at}))
+            AND (
+              ft_score IS NULL
+              OR TRIM(ft_score) = ''
+              OR TRIM(ft_score) = '#N/A'
+              OR ft_score !~ '^[0-9]+\\s*[:\\-]\\s*[0-9]+$'
+              OR NULLIF(TRIM(raw_data->>'ftScore'), '') IS NULL
+            )
+          RETURNING id
+        `.catch(() => []);
+
+    if (updated?.length) {
+      scoresUpdated += updated.length;
+      await sql`
+        UPDATE vip_picks
+        SET payload = jsonb_set(payload, '{ftScore}', to_jsonb(${item.ft}::text), true)
+        WHERE match_date = ${item.md}::date
+          AND (
+            LOWER(TRIM(match)) = LOWER(TRIM(${item.label}))
+            OR LOWER(TRIM(match)) = LOWER(TRIM(${`${item.ht} - ${item.at}`}))
+          )
+      `.catch(() => []);
+    } else {
+      unmatched.push(item);
+    }
+  }
+
+  // Fuzzy fallback (+/- 1 day, team-pair matcher) for rows not matched on exact team spelling/date
+  if (unmatched.length > 0) {
+    const dates = unmatched.map((u) => u.md).sort();
+    const minD = new Date(`${dates[0]}T12:00:00Z`);
+    minD.setUTCDate(minD.getUTCDate() - 1);
+    const maxD = new Date(`${dates[dates.length - 1]}T12:00:00Z`);
+    maxD.setUTCDate(maxD.getUTCDate() + 1);
+
+    const candidates = await sql`
+      SELECT id, match_date::text AS match_date_str, home_team, away_team, match_label, ft_score
+      FROM matches_cache
+      WHERE match_date >= ${minD.toISOString().slice(0, 10)}::date
+        AND match_date <= ${maxD.toISOString().slice(0, 10)}::date
+        AND (
+          ft_score IS NULL
+          OR TRIM(ft_score) = ''
+          OR TRIM(ft_score) = '#N/A'
+          OR ft_score !~ '^[0-9]+\\s*[:\\-]\\s*[0-9]+$'
+        )
+    `.catch(() => []);
+
+    for (const item of unmatched) {
+      const matchedRow = (candidates || []).find(
+        (c: any) =>
+          datesWithinDays(toSafeDateISO(c.match_date_str), item.md, 1) &&
+          teamsMatch(String(c.home_team || ""), item.ht) &&
+          teamsMatch(String(c.away_team || ""), item.at)
+      );
+      if (!matchedRow) continue;
+
+      const updated = await sql`
+        UPDATE matches_cache
+        SET
+          ft_score = ${item.ft},
+          raw_data = COALESCE(raw_data, '{}'::jsonb) || jsonb_build_object('ftScore', ${item.ft}::text, 'ft_score', ${item.ft}::text),
+          synced_at = NOW()
+        WHERE id = ${matchedRow.id}
+        RETURNING id
+      `.catch(() => []);
+      if (updated?.length) {
+        scoresUpdated += updated.length;
+        matchedRow.ft_score = item.ft;
+      }
+    }
+  }
+
+  if (scoresUpdated > 0) {
+    bumpMatchesCacheVersion();
+  }
+
+  return {
+    rowsProcessed: records.length,
+    scoresUpdated,
+    skipped,
+  };
+}
+
+/**
+ * Fetch finalized FT scores from the Google Sheet `missed_Results` feed and persist them
+ * into `matches_cache` (both `ft_score` column and `raw_data` JSONB).
+ */
+export async function syncMissedScoresFromSheet(
+  sql: any,
+  { throttleMs = 0 }: { throttleMs?: number } = {}
+): Promise<{
+  ok: boolean;
+  throttled?: boolean;
+  rowsProcessed: number;
+  scoresUpdated: number;
+  skipped: number;
+}> {
+  const now = Date.now();
+  if (throttleMs > 0 && now - lastSheetMissedSyncAt < throttleMs) {
+    return { ok: true, throttled: true, rowsProcessed: 0, scoresUpdated: 0, skipped: 0 };
+  }
+
+  const response = await fetch(MISSED_RESULTS_CSV_URL, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch missed_Results CSV (${response.status})`);
+  }
+
+  lastSheetMissedSyncAt = Date.now();
+  const rows = parseQuotedCSV(await response.text());
+  const res = await applyMissedScoresToDb(sql, rows);
+  return { ok: true, ...res };
 }

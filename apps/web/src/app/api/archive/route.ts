@@ -1,11 +1,52 @@
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
+import {
+  getLagosDateISO,
+  parseFtScore,
+  syncMissedScoresFromSheet,
+} from "@/lib/settlement";
+
+function hydrateArchiveRow(r: any) {
+  const raw = r?.raw_data && typeof r.raw_data === "object" ? r.raw_data : {};
+  const candidates = [r?.ft_score, raw.ftScore, raw.ft_score, raw?.raw_data?.ftScore];
+  let validScore: string | null = null;
+  for (const c of candidates) {
+    const parsed = parseFtScore(c);
+    if (parsed) {
+      validScore = parsed.raw;
+      break;
+    }
+  }
+
+  return {
+    ...raw,
+    match: raw.match || r.match_label || `${r.home_team} - ${r.away_team}`,
+    match_label: r.match_label || raw.match_label || raw.match,
+    home_team: r.home_team || raw.home_team,
+    away_team: r.away_team || raw.away_team,
+    match_date: r.match_date || raw.match_date || raw.date,
+    match_time: r.match_time || raw.match_time || raw.time,
+    country: r.country || raw.country,
+    league: r.league || raw.league,
+    guide: r.guide || raw.guide || raw.pick,
+    tips: r.tips || raw.tips,
+    chance: r.chance ?? raw.chance,
+    rating: r.rating ?? raw.rating,
+    ftScore: validScore || "",
+    ft_score: validScore || "",
+    raw_data: {
+      ...raw,
+      ftScore: validScore || "",
+      ft_score: validScore || "",
+    },
+  };
+}
 
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     const dateParam = url.searchParams.get("date");
-    
+
     if (!dateParam) {
       return Response.json({ error: "Missing date parameter" }, { status: 400 });
     }
@@ -42,25 +83,66 @@ export async function GET(request: Request) {
       );
     }
 
-    // Fetch matches for this specific date
-    const rows = await sql`
-      SELECT raw_data 
+    // Fetch matches for this specific date (selecting scalar ft_score + metadata + raw_data)
+    let rows = await sql`
+      SELECT
+        ft_score,
+        home_team,
+        away_team,
+        match_label,
+        match_date::text AS match_date,
+        match_time,
+        country,
+        league,
+        guide,
+        tips,
+        chance,
+        rating,
+        raw_data
       FROM matches_cache
-      WHERE match_date = ${dateParam}
+      WHERE match_date = ${dateParam}::date
       ORDER BY match_time ASC
     `;
 
-    // Filter to only include matches that have a valid full-time score
-    const matchesWithResults = rows
-      .map((r) => r.raw_data)
-      .filter((m) => {
-        const score = m.ftScore || m.ft_score || (m.raw_data && m.raw_data.ftScore);
-        return score && typeof score === 'string' && score !== '#N/A' && score.includes(':');
-      });
+    let hydrated = rows.map(hydrateArchiveRow);
+    let matchesWithResults = hydrated.filter((m) => Boolean(parseFtScore(m.ftScore)));
+
+    // If looking up a past date that has missing scores in DB (e.g. next-day scores just added to missed_Results),
+    // trigger a throttled sync from the missing-scores source once and re-read from DB.
+    const todayLagos = getLagosDateISO();
+    if (dateParam < todayLagos && rows.length > 0 && matchesWithResults.length < rows.length) {
+      try {
+        const syncRes = await syncMissedScoresFromSheet(sql, { throttleMs: 90_000 });
+        if (!syncRes.throttled && syncRes.scoresUpdated > 0) {
+          rows = await sql`
+            SELECT
+              ft_score,
+              home_team,
+              away_team,
+              match_label,
+              match_date::text AS match_date,
+              match_time,
+              country,
+              league,
+              guide,
+              tips,
+              chance,
+              rating,
+              raw_data
+            FROM matches_cache
+            WHERE match_date = ${dateParam}::date
+            ORDER BY match_time ASC
+          `;
+          hydrated = rows.map(hydrateArchiveRow);
+          matchesWithResults = hydrated.filter((m) => Boolean(parseFtScore(m.ftScore)));
+        }
+      } catch (_) {}
+    }
 
     return Response.json({
       matches: matchesWithResults,
       count: matchesWithResults.length,
+      totalForDate: rows.length,
       access: { isAdmin, isPremium, isSilver }
     });
   } catch (error: any) {

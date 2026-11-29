@@ -24,14 +24,25 @@ export default function ArchivePage() {
 
   // Helper function to evaluate outcomes for a single match row
   const evaluateMatch = (match: any) => {
-    const scoreRaw = match.ftScore || match.ft_score || (match.raw_data && match.raw_data.ftScore) || "";
-    const hasValidScore = typeof scoreRaw === 'string' && scoreRaw.includes(':');
-    
+    const candidates = [
+      match.ftScore,
+      match.ft_score,
+      match.raw_data?.ftScore,
+      match.raw_data?.ft_score,
+    ];
+    let scoreRaw = "";
     let hg = 0, ag = 0;
-    if (hasValidScore) {
-      const parts = scoreRaw.split(':');
-      hg = parseInt(parts[0], 10) || 0;
-      ag = parseInt(parts[1], 10) || 0;
+    let hasValidScore = false;
+    for (const c of candidates) {
+      const s = String(c ?? "").trim();
+      const m = s.match(/^(\d+)\s*[:\-]\s*(\d+)$/);
+      if (m) {
+        hg = parseInt(m[1], 10);
+        ag = parseInt(m[2], 10);
+        scoreRaw = `${hg}:${ag}`;
+        hasValidScore = true;
+        break;
+      }
     }
 
     const actual1X2 = hg > ag ? "HOME" : hg < ag ? "AWAY" : "DRAW";

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { GET as getMatches } from "../matches/route";
+import { analyzeMatchOutliers } from "@/utils/outlierEngine";
 import {
   addScoreRecord,
   createScoreLookupIndex,
@@ -723,11 +724,13 @@ function extractEligibleMarkets(
   const ftsAvg = (hfts + afts) / 2;
   const parsedScore = parseFtScore(m.cScore || m.predictedScore);
   const modelRating = toNum(m.rating, 50);
+  const outlier = analyzeMatchOutliers(m);
 
   const contextTag = [
     standings.note,
     recent.hasRecent ? `Form ${recent.home.ppg.toFixed(1)}v${recent.away.ppg.toFixed(1)} PPG` : "",
     h2h.hasH2H ? `H2H(${h2h.gp})` : "",
+    outlier.isPositiveOutlier ? `Outlier Edge` : "",
   ].filter(Boolean).join(" • ");
 
   const pushCandidate = (c: {
@@ -743,9 +746,11 @@ function extractEligibleMarkets(
     const hasBookieOdds = c.bookieOdds >= 1.12;
     if (!ignoreOdds && c.fairOdds <= 1.05 && !hasBookieOdds) return;
     const finalOdds = hasBookieOdds ? Number(c.bookieOdds.toFixed(2)) : (ignoreOdds ? 0 : Number(c.fairOdds.toFixed(2)));
-    const conf = Math.round(Math.max(40, Math.min(96, c.confidence)));
-    const ratingAdj = (modelRating - 50) * 0.12;
-    const qualityScore = conf + prestige.bonus + ratingAdj + (c.contextBonus || 0);
+    const oAdj = outlier.getMarketAdjustment(c.market, c.option);
+    const conf = Math.round(Math.max(40, Math.min(96, c.confidence + oAdj.probDelta * 0.6)));
+    const ratingAdj = (modelRating - 50) * 0.12 + outlier.ratingBoost * 0.4;
+    const trapPenalty = oAdj.isTrap ? -7 : 0;
+    const qualityScore = conf + prestige.bonus + ratingAdj + (c.contextBonus || 0) + oAdj.scoreDelta + trapPenalty;
     candidates.push({
       market: c.market,
       option: c.option,

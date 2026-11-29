@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import sql from "../utils/sql";
 import { auth } from "@/auth";
+import { syncSandboxFromDatabase } from "@/lib/sandboxSync";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -22,6 +23,14 @@ async function getCachedMlArchive() {
   }
 
   const promise = (async () => {
+    // Incrementally fold any newly settled matches from `matches_cache` into `sandbox_archive`
+    // purely within Postgres (zero external Google Sheets network calls)
+    try {
+      await syncSandboxFromDatabase(sql, { limit: 600 });
+    } catch (syncErr) {
+      console.warn("Incremental DB sandbox sync skipped:", (syncErr as any)?.message);
+    }
+
     const rows = await sql`
       SELECT 
         model_chance as chance, 
@@ -51,13 +60,10 @@ async function getCachedMlArchive() {
 
 export async function GET(request: Request) {
   try {
-    // Check session
     const sessionData = await auth();
-
     const email = sessionData?.user?.email;
 
     if (email) {
-      // Check role from DB
       const users = await sql`
         SELECT user_role, subscription_status, subscription_expires_at
         FROM auth_users

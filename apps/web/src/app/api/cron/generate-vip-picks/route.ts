@@ -1,6 +1,7 @@
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { computeDerivedPickFromStats } from "@/utils/vipAlgorithm";
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
 export const dynamic = "force-dynamic";
 
 /* =========================
@@ -248,8 +249,10 @@ async function buildPicksData(minChance, minRating, minRecents) {
     const d = parseSheetDateToThisYear(dateStr);
     if (!isToday(d)) continue;
 
-    const algChance = num(val(r, col.chance));
+    const rawAlgChance = num(val(r, col.chance));
+    const algChance = boostChanceWithOutliers(rawAlgChance, r);
     const algRating = num(val(r, col.rating));
+    const outlierInfo = analyzeMatchOutliers(r);
 
     if (algChance < minChance || algRating < minRating) continue;
 
@@ -288,6 +291,7 @@ async function buildPicksData(minChance, minRating, minRecents) {
     };
 
     const derived = computeDerivedPickFromStats({
+      ...r,
       hgs,
       hgc,
       ags,
@@ -330,14 +334,15 @@ async function buildPicksData(minChance, minRating, minRecents) {
       vals: marketSignalVals,
     });
 
-    // Upgraded vipScore: weights EV-based score (evScore) more heavily when available
+    // Upgraded vipScore: weights EV-based score & positive statistical outlier edges
     const evScore = Number.isFinite(derived.evScore) ? derived.evScore : 0;
     const ev   = Number.isFinite(derived.ev) ? derived.ev : null;
     const edge = Number.isFinite(derived.edge) ? derived.edge : null;
     const isValueBet = ev !== null && ev > 0;
-    const vipScore = isValueBet
+    const outlierBonus = outlierInfo.isPositiveOutlier ? Math.round(outlierInfo.chanceBoost * 0.5) : outlierInfo.isVolatileOutlier ? -3 : 0;
+    const vipScore = Math.min(99, Math.max(0, (isValueBet
       ? Math.round(0.40 * confidence + 0.35 * algRating + 0.25 * Math.min(evScore * 100, 100))
-      : Math.round(0.55 * confidence + 0.45 * algRating);
+      : Math.round(0.55 * confidence + 0.45 * algRating)) + outlierBonus));
 
     const derivedOdds = derived.odds;
     const ftScoreVal = val(r, col.ftScore);

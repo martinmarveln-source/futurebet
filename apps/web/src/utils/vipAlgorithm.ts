@@ -1,3 +1,5 @@
+import { analyzeMatchOutliers } from "./outlierEngine";
+
 export const FACT = [1, 1, 2, 6, 24, 120, 720];
 
 export function poissonP(lam: number, k: number) {
@@ -193,24 +195,26 @@ function getBestEVOption(options: any[]): any | null {
   return null;
 }
 
-export function computeDerivedPickFromStats({
-  hgs,
-  hgc,
-  ags,
-  agc,
-  hFormStr,
-  aFormStr,
-  hcs,
-  acs,
-  hfts,
-  afts,
-  h2hGp,
-  h2hH,
-  h2hA,
-  h2hOv,
-  h2hGg,
-  rawOdds,
-}: any) {
+export function computeDerivedPickFromStats(input: any) {
+  const {
+    hgs,
+    hgc,
+    ags,
+    agc,
+    hFormStr,
+    aFormStr,
+    hcs,
+    acs,
+    hfts,
+    afts,
+    h2hGp,
+    h2hH,
+    h2hA,
+    h2hOv,
+    h2hGg,
+    rawOdds,
+  } = input;
+
   const { lambdaH, lambdaA } = deriveLambdas({
     hgs,
     hgc,
@@ -224,6 +228,7 @@ export function computeDerivedPickFromStats({
     afts,
   });
 
+  const outlier = analyzeMatchOutliers(input);
   const { probs, predictedScore } = computeMarketsFromLambdas(lambdaH, lambdaA);
 
   let h2hHomeBoost = 0;
@@ -238,28 +243,28 @@ export function computeDerivedPickFromStats({
     if (Number(h2hGg) > 60) h2hBttsBoost = 0.1;
   }
 
-  const pOver25 = clamp01(probs.over25 + h2hOverBoost);
-  const pUnder25 = clamp01(1 - pOver25);
-  const pOver15 = clamp01(probs.over15 + (h2hOverBoost > 0 ? 0.05 : 0));
+  const pOver25 = clamp01(probs.over25 + h2hOverBoost + outlier.overProbBoost / 120);
+  const pUnder25 = clamp01(1 - pOver25 + outlier.underProbBoost / 120);
+  const pOver15 = clamp01(probs.over15 + (h2hOverBoost > 0 ? 0.05 : 0) + (outlier.overProbBoost * 0.6) / 120);
   const pUnder15 = clamp01(1 - pOver15);
-  const pBtts = clamp01(probs.btts + h2hBttsBoost);
-  const pBttsNo = clamp01(1 - pBtts);
-  const pHome = clamp01(probs.home + h2hHomeBoost);
-  const pDraw = clamp01(probs.draw); 
-  const pAway = clamp01(probs.away + h2hAwayBoost);
-  
-  const p1X = clamp01(pHome + pDraw);
+  const pBtts = clamp01(probs.btts + h2hBttsBoost + outlier.bttsYesBoost / 120);
+  const pBttsNo = clamp01(1 - pBtts + outlier.bttsNoBoost / 120);
+  const pHome = clamp01(probs.home + h2hHomeBoost + outlier.homeProbBoost / 120);
+  const pDraw = clamp01(probs.draw + outlier.drawProbBoost / 120);
+  const pAway = clamp01(probs.away + h2hAwayBoost + outlier.awayProbBoost / 120);
+
+  const p1X = clamp01(pHome + pDraw + (outlier.homeTrapPenalty > 0 ? 0.02 : 0));
   const p12 = clamp01(pHome + pAway);
-  const pX2 = clamp01(pDraw + pAway);
+  const pX2 = clamp01(pDraw + pAway + (outlier.awayTrapPenalty > 0 ? 0.02 : 0));
 
   const dcOdds = getDoubleChanceOdds(rawOdds);
 
   // All market options
   const allOptions = [
     // 1X2
-    { market: "1X2", selection: "Home", pickLabel: "1X2 - Home", p: pHome, odds: Number(rawOdds?.home) || 0 },
+    { market: "1X2", selection: "Home", pickLabel: "1X2 - Home", p: outlier.homeTrapPenalty > 0 ? pHome * 0.92 : pHome, odds: Number(rawOdds?.home) || 0 },
     { market: "1X2", selection: "Draw", pickLabel: "1X2 - Draw", p: pDraw, odds: Number(rawOdds?.draw) || 0 },
-    { market: "1X2", selection: "Away", pickLabel: "1X2 - Away", p: pAway, odds: Number(rawOdds?.away) || 0 },
+    { market: "1X2", selection: "Away", pickLabel: "1X2 - Away", p: outlier.awayTrapPenalty > 0 ? pAway * 0.92 : pAway, odds: Number(rawOdds?.away) || 0 },
     // Double Chance
     { market: "Double Chance", selection: "1X", pickLabel: "Double Chance - 1X", p: p1X, odds: dcOdds.h1x },
     { market: "Double Chance", selection: "12", pickLabel: "Double Chance - 12", p: p12, odds: dcOdds.h12 },
@@ -280,10 +285,14 @@ export function computeDerivedPickFromStats({
   // Reject if no qualifying pick found
   if (!top) return null;
 
+  const boostedConfidence = Math.min(96, Math.max(0, Math.round(top.p * 100 + outlier.chanceBoost * 0.5)));
+
   return {
     ...top,
     predictedScore,
-    confidence: Math.round(top.p * 100),
+    confidence: boostedConfidence,
+    outlierTags: outlier.tags,
+    outlierBoost: outlier.chanceBoost,
     model: {
       lambdaH,
       lambdaA,

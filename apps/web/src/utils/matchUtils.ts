@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "./outlierEngine";
+
 export function bestPickFromMatch(m, style = "balanced") {
   const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
@@ -56,9 +58,14 @@ export function bestPickFromMatch(m, style = "balanced") {
     .filter((x) => x.prob > 0 && x.prob <= 100)
     .map((x) => ({ ...x, score: x.prob })); // base scoring
 
-  // Style tuning & draw protection
+  // Style tuning, outlier edge calibration & draw protection
+  const outlier = analyzeMatchOutliers(m);
   const isHighDraw = pDraw >= 27;
   for (const c of candidates) {
+    const oAdj = outlier.getMarketAdjustment(c.market, c.option);
+    c.prob = clampN(c.prob + oAdj.probDelta, 1, 96);
+    c.score = c.prob + oAdj.scoreDelta - (oAdj.isTrap ? 6 : 0);
+
     if (isHighDraw) {
       if (c.market === "1X2" && c.option !== "Draw") c.score *= 0.88;
       if (c.market === "Double Chance") c.score *= 1.12;
@@ -90,7 +97,7 @@ export function bestPickFromMatch(m, style = "balanced") {
       if (c.market === "Double Chance") c.score *= 0.95;
     }
 
-    // balanced = do nothing (pure highest probability)
+    // balanced = pure outlier-calibrated probability
   }
 
   // Pick highest score
@@ -103,6 +110,7 @@ export function bestPickFromMatch(m, style = "balanced") {
     selectedMarket: best.market,
     selectedOption: best.option,
     bestProb: best.prob,
+    outlierSummary: outlier.summary,
   };
 }
 
@@ -129,9 +137,10 @@ export function clampN(n, a, b) {
 }
 
 export function vipScoreFromMatch(m) {
-  const c = Number(m?.chance) || 0;
-  const r = Number(m?.rating) || 0;
-  return Math.round(c * 0.6 + r * 0.4);
+  const c = boostChanceWithOutliers(Number(m?.chance) || 0, m);
+  const outlier = analyzeMatchOutliers(m);
+  const r = clampN((Number(m?.rating) || 0) + outlier.ratingBoost * 0.5, 0, 99);
+  return Math.round(clampN(c * 0.6 + r * 0.4, 0, 99));
 }
 
 export function approxOverProbFromAvg(avgGoals, line) {
@@ -598,6 +607,15 @@ export function pickBestSelectionForMatch(m, style, prefs) {
   if (style === "safe" && lowTier) return null;
 
   if (!candidates.length) return null;
+
+  // Apply unified Outlier Engine adjustments across all candidate markets before combos/ranking
+  const outlier = analyzeMatchOutliers(m);
+  for (const c of candidates) {
+    const oAdj = outlier.getMarketAdjustment(c.selectedMarket, c.selectedOption);
+    c.prob = clampN(c.prob + oAdj.probDelta, 1, 96);
+    c.score = Number((c.score + oAdj.scoreDelta - (oAdj.isTrap ? 6 : 0)).toFixed(2));
+    c.outlierTags = outlier.tags;
+  }
 
   // If user selected specific markets,
   // prefer those instead of global highest score

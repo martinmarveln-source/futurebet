@@ -4,6 +4,7 @@ import {
   vipScoreFromMatch,
   pickBestSelectionForMatch,
 } from "@/utils/matchUtils";
+import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
 import useBetslipStore, { getRealOdds } from "@/store/betslipStore";
 
 export function useAutoPickLogic({
@@ -222,8 +223,9 @@ export function useAutoPickLogic({
 
   const vipScoreOf = useCallback(
     (m) => {
-      const c = selectors.getChance(m);
-      const r = selectors.getRating(m);
+      const outlier = analyzeMatchOutliers(m);
+      const c = boostChanceWithOutliers(selectors.getChance(m), m);
+      const r = Math.min(99, Math.max(0, selectors.getRating(m) + outlier.ratingBoost * 0.5));
       return Math.round(c * 0.6 + r * 0.4);
     },
     [selectors],
@@ -238,11 +240,12 @@ export function useAutoPickLogic({
         return true; 
       }
       
-      const c = selectors.getChance(m);
-      const r = selectors.getRating(m);
+      const outlier = analyzeMatchOutliers(m);
+      const c = boostChanceWithOutliers(selectors.getChance(m), m);
+      const r = selectors.getRating(m) + outlier.ratingBoost * 0.5;
       const flag = selectors.getFlag(m) === "✅";
 
-      if (autoStyle === "safe") return flag && c >= 75 && r >= 70;
+      if (autoStyle === "safe") return !outlier.isVolatileOutlier && flag && c >= 75 && r >= 70;
       if (autoStyle === "balanced")
         return (flag && c >= 70) || (c >= 72 && r >= 65);
       return flag || (c >= 65 && r >= 60);
@@ -292,11 +295,10 @@ export function useAutoPickLogic({
       .filter(stylePass)
 
       
-    // Sort logic
+    // Sort logic with outlier boost
     candidates.sort((a, b) => {
       if (autoStyle === "ev") {
-        // For EV we just sort by raw chance as a proxy, real EV calculated inside the loop
-        return selectors.getChance(b) - selectors.getChance(a);
+        return boostChanceWithOutliers(selectors.getChance(b), b) - boostChanceWithOutliers(selectors.getChance(a), a);
       }
       return vipScoreOf(b) - vipScoreOf(a);
     });

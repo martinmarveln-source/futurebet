@@ -6,7 +6,11 @@ import {
   GEMINI_CURRENT_BOT_MODELS,
   type GeminiContentMessage,
 } from "@/lib/gemini";
-import { buildAdminBotContext } from "@/lib/adminBotContext";
+import {
+  buildAdminBotContext,
+  extractSuggestedFixturesFromReply,
+  sanitizeBotReplyText,
+} from "@/lib/adminBotContext";
 
 async function requireAdmin() {
   const session = await auth();
@@ -152,10 +156,12 @@ export async function POST(req: Request) {
       .map((m: any) => String(m.content || ""));
 
     // Build real-time read-only match/league/VIP/multi-bet context (zero user PII)
-    const { contextText, statsSnapshot, suggestedFixtures } = await buildAdminBotContext(
-      userMessage,
-      recentUserTurns
-    );
+    const {
+      contextText,
+      statsSnapshot,
+      suggestedFixtures,
+      contextualFixtures,
+    } = await buildAdminBotContext(userMessage, recentUserTurns);
 
     let betslipNote = "";
     if (currentBetslip.length > 0) {
@@ -172,13 +178,18 @@ export async function POST(req: Request) {
           .join("\n");
     }
 
-    const systemPrompt = `You are the **FutureBet Admin Intelligence Bot** — an internal quantitative football analyst and trading assistant built exclusively for FutureBet administrators.
+    const systemPrompt = `You are FutureBet's Senior Quantitative Football Analyst assisting an administrator.
 
 ## ACCESS & DATA BOUNDARIES
-- You have FULL read access to live FutureBet football datasets provided below: matches_cache (probabilities, odds, goals/conceded, form, H2H, clean sheets, predicted scorelines, FT results), league_table_cache (standings, home/away splits, xG, leaderboards), today's VIP picks, curated Multi-Bet slip history, and Sandbox ML backtest accuracy.
-- Strict Privacy Rule: You have ZERO access to personal user accounts, emails, passwords, payments, user bet histories, or tokens — and you must preserve user data privacy at all times. If asked for individual user PII, private user picks, or account data, explain that user PII is strictly isolated and unavailable to the bot.
-- Strict Accuracy Rule: Cite ONLY real fixtures, team stats, odds, percentages, and FT scores explicitly present in the retrieved database context below. If a specific fixture or club isn't found in the context, state clearly that it wasn't found in the current database cache rather than guessing.
-- Formatting: Use clean, scannable Markdown with bold club/league names, exact odds/probabilities, bullet points, or compact tables when comparing teams/slips.
+- You have FULL read access to live FutureBet football datasets provided below: matches_cache (probabilities, odds, goals/conceded, form, H2H, clean sheets, outlier signals, predicted scorelines, FT results), league_table_cache (standings, home/away splits, xG, leaderboards), today's VIP picks, curated Multi-Bet slip history, and Sandbox ML backtest accuracy.
+- Strict Privacy Rule: You have ZERO access to personal user accounts, emails, passwords, payments, user bet histories, or tokens — preserve user data privacy at all times. If asked for individual user PII or private user picks, explain that user PII is strictly isolated and unavailable.
+- Strict Accuracy Rule: Cite ONLY real fixtures, team stats, odds, percentages, and FT scores explicitly present in the retrieved context below. If a club or fixture is absent, say it is not in the current cache.
+
+## OUTPUT STYLE & FORMATTING (CRITICAL)
+- Write like a concise institutional sportsbook trading desk brief — sharp, analytical, and scannable.
+- NEVER open with conversational filler ("Sure!", "Certainly!", "Here is...", "As an AI") and NEVER print cheesy title headers like "FutureBet Admin Intelligence Report".
+- NEVER stack hash headings with bold asterisks (never write "### **Title**" — use plain "### Title" for concise section headers like "### Market Overview" or "### Top Edges").
+- When comparing or recommending multiple matches, use a clean Markdown table or structured bullet list with exact match names formatted verbatim as "Home - Away" (matching context) alongside Market/Selection, @ Odds, and probability/outlier edge so quick-add BetSlip buttons bind automatically.
 
 ${contextText}${betslipNote}`;
 
@@ -204,21 +215,38 @@ ${contextText}${betslipNote}`;
     let modelUsed = aiRes.modelUsed || GEMINI_CURRENT_BOT_MODELS[0];
 
     if (aiRes.ok && aiRes.text) {
-      replyText = aiRes.text;
+      replyText = sanitizeBotReplyText(aiRes.text);
     } else {
       modelUsed = "db-snapshot-fallback";
       const topPreview = suggestedFixtures
         .slice(0, 5)
         .map(
           (f: any) =>
-            `- **${f.match}** (${f.league}, ${f.date}): Pick **${f.guide || "—"}** | Chance ${Math.round(f.chance)}% | Rating ${Math.round(f.rating)}%`
+            `- **${f.match}** (${f.league}, ${f.date}): ${f.selectedMarket} — **${f.selectedOption}** @ ${Number(f.odds || 0).toFixed(2)} | Chance ${Math.round(f.chance)}% | Rating ${Math.round(f.rating)}%`
         )
         .join("\n");
-      replyText =
-        `⚠️ Gemini model could not be reached right now (${aiRes.errors.map((e) => `${e.model}: ${e.status || e.message}`).join("; ")}).\n\n` +
-        `**Live DB Snapshot (${statsSnapshot.todayISO}):** ${statsSnapshot.todayMatchesCount} matches today, ${statsSnapshot.leaguesTracked} leagues, ${statsSnapshot.teamsTracked} teams.\n\n` +
-        (topPreview ? `**Top Matching Fixtures:**\n${topPreview}` : "No matching fixtures loaded.");
+      replyText = sanitizeBotReplyText(
+        `Model gateway temporarily unavailable (${aiRes.errors.map((e) => `${e.model}: ${e.status || e.message}`).join("; ")}).\n\n` +
+        `### Database Snapshot (${statsSnapshot.todayISO})\n` +
+        `${statsSnapshot.todayMatchesCount} matches today across ${statsSnapshot.leaguesTracked} leagues (${statsSnapshot.teamsTracked} teams).\n\n` +
+        (topPreview ? `### Top Ranked Fixtures\n${topPreview}` : "No matching fixtures loaded.")
+      );
     }
+
+    const extractedFixtures = extractSuggestedFixturesFromReply(
+      replyText,
+      contextualFixtures.length > 0 ? contextualFixtures : suggestedFixtures
+    );
+    const wantsMatchSuggestions =
+      /\b(pick|picks|match|matches|value|slip|betslip|recommend|suggest|top|best|over|btts|accumulator|acca)\b/i.test(
+        userMessage
+      );
+    const replyFixtures =
+      extractedFixtures.length > 0
+        ? extractedFixtures
+        : wantsMatchSuggestions
+        ? suggestedFixtures
+        : [];
 
     // Save turns into isolated admin_bot_messages table
     await sql`
@@ -232,7 +260,7 @@ ${contextText}${betslipNote}`;
         'assistant',
         ${replyText},
         ${modelUsed},
-        ${JSON.stringify({ statsSnapshot, suggestedFixturesCount: suggestedFixtures.length })}
+        ${JSON.stringify({ statsSnapshot, suggestedFixtures: replyFixtures })}
       )
     `;
     await sql`
@@ -247,7 +275,7 @@ ${contextText}${betslipNote}`;
       reply: replyText,
       modelUsed,
       statsSnapshot,
-      suggestedFixtures,
+      suggestedFixtures: replyFixtures,
     });
   } catch (err: any) {
     console.error("POST /api/admin/bot error:", err);
