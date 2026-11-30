@@ -1,22 +1,37 @@
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
+
+const PERMISSIONS_FRESH_TTL = 5 * 60 * 1000;
+const PERMISSIONS_STALE_TTL = 24 * 60 * 60 * 1000;
+const permissionsCache = new Map<string, { payload: any; ts: number }>();
+
+const GUEST_PERMISSIONS_PAYLOAD = {
+  hasAccess: false,
+  role: "guest",
+  subscription: "none",
+  isAdmin: false,
+  isPremium: false,
+  isSilver: false,
+  hasValidSubscription: false,
+  hasFilterAccess: false,
+  canAccessAIInsights: false,
+};
 
 export async function GET() {
+  let userEmail = "";
   try {
     const session = await auth();
 
     if (!session?.user?.email) {
-      return Response.json({
-        hasAccess: false,
-        role: "guest",
-        subscription: "none",
-        isAdmin: false,
-        isPremium: false,
-        isSilver: false,
-        hasValidSubscription: false,
-        hasFilterAccess: false,
-        canAccessAIInsights: false,
-      });
+      return Response.json(GUEST_PERMISSIONS_PAYLOAD);
+    }
+
+    userEmail = String(session.user.email).toLowerCase().trim();
+    const cached = permissionsCache.get(userEmail);
+    if (cached && Date.now() - cached.ts < PERMISSIONS_FRESH_TTL) {
+      return Response.json(cached.payload);
     }
 
     const users = await sql`
@@ -28,17 +43,7 @@ export async function GET() {
     const user = users[0];
 
     if (!user) {
-      return Response.json({
-        hasAccess: false,
-        role: "guest",
-        subscription: "none",
-        isAdmin: false,
-        isPremium: false,
-        isSilver: false,
-        hasValidSubscription: false,
-        hasFilterAccess: false,
-        canAccessAIInsights: false,
-      });
+      return Response.json(GUEST_PERMISSIONS_PAYLOAD);
     }
 
     // 🔥 UPGRADE: Hierarchical & Subscription-Aware Role Checking
@@ -70,7 +75,7 @@ export async function GET() {
     // AI Insights access: Admin, Premium, and Silver users
     const canAccessAIInsights = isPremium || isSilver;
 
-    return Response.json({
+    const payload = {
       hasAccess: true,
       role: role,
       subscription: subStatus,
@@ -93,23 +98,43 @@ export async function GET() {
       // Admin override flags
       adminOverride: isAdmin,
       unlimitedAccess: isAdmin,
-    });
-  } catch (error) {
+    };
+
+    if (permissionsCache.size >= 500) {
+      const oldestKey = permissionsCache.keys().next().value;
+      if (oldestKey) permissionsCache.delete(oldestKey);
+    }
+    permissionsCache.set(userEmail, { payload, ts: Date.now() });
+    void warmTelegramAlertConfig().catch(() => {});
+
+    return Response.json(payload);
+  } catch (error: any) {
     console.error("Error checking user permissions:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "User Permissions DB Reconnecting"
+        : "User Permissions Check Error",
+      message: error?.message || String(error || "Failed to check permissions"),
+      path: "/api/user/permissions",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
+
+    if (userEmail) {
+      const stale = permissionsCache.get(userEmail);
+      if (stale && Date.now() - stale.ts < PERMISSIONS_STALE_TTL) {
+        return Response.json({ ...stale.payload, stale: true });
+      }
+    }
+
     return Response.json(
       {
-        hasAccess: false,
-        role: "guest",
-        subscription: "none",
-        isAdmin: false,
-        isPremium: false,
-        isSilver: false,
-        hasValidSubscription: false,
-        hasFilterAccess: false,
-        canAccessAIInsights: false,
-        error: "Failed to check permissions",
+        ...GUEST_PERMISSIONS_PAYLOAD,
+        serviceDegraded: true,
       },
-      { status: 500 }
+      { status: 200 }
     );
   }
 }

@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import sql from "../../../utils/sql";
 import { auth } from "@/auth";
 import { hasPremiumAccess } from "@/utils/premium";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 export async function GET(
   request: Request,
@@ -95,6 +97,8 @@ export async function GET(
     const matchesPlayed = totalGp > 0 ? Math.round(totalGp / 2) : 0;
     const goalsPerGame  = matchesPlayed > 0 ? ((totalGs + totalGc) / 2 / matchesPlayed) : 0;
 
+    void warmTelegramAlertConfig().catch(() => {});
+
     return NextResponse.json({
       success: true,
       isPremium,
@@ -116,9 +120,24 @@ export async function GET(
 
   } catch (error: any) {
     console.error("League stats error:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage ? "League Stats DB Reconnecting" : "League Stats Endpoint Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/stats/league",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
     return NextResponse.json(
-      { success: false, error: "Failed to fetch league stats." },
-      { status: 500 }
+      {
+        success: false,
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+        error: outage
+          ? "League statistics are temporarily reconnecting. Please try again shortly."
+          : "Failed to fetch league stats.",
+      },
+      { status: outage ? 503 : 500 }
     );
   }
 }

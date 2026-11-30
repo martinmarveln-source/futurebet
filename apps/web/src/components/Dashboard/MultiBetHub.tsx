@@ -403,7 +403,7 @@ export default function MultiBetHub({
       if (!res.ok) throw new Error("Failed to load tracking history");
       return res.json();
     },
-    staleTime: 1000 * 20, // 20s cache for fast settlement updates
+    staleTime: 1000 * 60 * 5, // 5 min cache to cut DB egress while staying fresh on user mutations
     enabled: activeTab === "tracker",
     refetchOnWindowFocus: false,
   });

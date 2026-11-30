@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, Lock, RefreshCw, Sparkles, Database } from "lucide-react";
+import { ReconnectNoticeCard } from "@/components/FriendlyErrorView";
 import MatchCard from "./MatchCard";
 import useUser from "@/utils/useUser";
 import useUserPermissions from "@/hooks/useUserPermissions";
@@ -280,6 +281,7 @@ export default function MatchesList({
   sortBy,
   isPro,
   activeMarket,
+  onRetry,
 }) {
   const [visibleMatches, setVisibleMatches] = useState(12);
   const [exportingType, setExportingType] = useState(null);
@@ -587,23 +589,23 @@ export default function MatchesList({
       );
     }
 
-    if (matchesError) {
+    if (
+      matchesError ||
+      (matchesData?.summary?.serviceDegraded && sortedMatches.length === 0)
+    ) {
+      const errObj =
+        matchesError ||
+        new Error(matchesData?.summary?.message || "Live match feed reconnecting");
       return (
-        <div
-          className={cn(
-            "m-4 p-6 rounded-2xl border text-center",
-            darkMode
-              ? "bg-red-500/10 border-red-500/20 text-red-400"
-              : "bg-red-50 border-red-200 text-red-600"
-          )}
-        >
-          <p className="text-xs font-black uppercase tracking-widest mb-1">
-            System Error
-          </p>
-          <p className="text-sm font-medium opacity-80">
-            {matchesError.message}
-          </p>
-        </div>
+        <ReconnectNoticeCard
+          title="Live Match Feed Reconnecting"
+          description="Our match feed is temporarily refreshing live statistics. Our team has been automatically notified — please retry in a moment."
+          error={errObj}
+          reportTitle="Explore Matches Feed Interrupted"
+          darkMode={darkMode}
+          onRetry={onRetry}
+          className="m-4"
+        />
       );
     }
 

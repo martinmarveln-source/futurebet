@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
 import { auth } from "@/auth";
 import { hasPremiumAccess } from "@/utils/premium";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -486,9 +488,29 @@ export async function GET(request: Request) {
     }
     insightsRespCache.set(respKey, { payload: resultPayload, ts: Date.now() });
 
+    void warmTelegramAlertConfig().catch(() => {});
+
     return NextResponse.json(resultPayload);
-  } catch (error) {
+  } catch (error: any) {
     console.error("Insights error:", error);
-    return NextResponse.json({ success: false }, { status: 500 });
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage ? "Insights DB Reconnecting" : "Insights Endpoint Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/stats/insights",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
+    return NextResponse.json(
+      {
+        success: false,
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+        error: outage
+          ? "Insights engine is temporarily reconnecting. Please try again shortly."
+          : "Failed to compute insights.",
+      },
+      { status: outage ? 503 : 500 }
+    );
   }
 }

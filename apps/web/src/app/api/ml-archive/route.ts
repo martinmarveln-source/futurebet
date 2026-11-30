@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import sql from "../utils/sql";
 import { auth } from "@/auth";
 import { syncSandboxFromDatabase } from "@/lib/sandboxSync";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -99,7 +101,25 @@ export async function GET(request: Request) {
       );
     }
 
-    const data = await getCachedMlArchive();
+    let data: any[] = [];
+    try {
+      data = await getCachedMlArchive();
+      void warmTelegramAlertConfig().catch(() => {});
+    } catch (archiveErr: any) {
+      if (mlArchiveCache.data && mlArchiveCache.data.length > 0) {
+        void reportIssueToTelegram({
+          source: "server",
+          title: "ML Archive DB Reconnecting (Serving Cached Snapshot)",
+          message: archiveErr?.message || String(archiveErr || "DB fetch error"),
+          path: "/api/ml-archive",
+          statusCode: 503,
+        });
+        return NextResponse.json(mlArchiveCache.data, {
+          headers: { "Cache-Control": "private, max-age=60" },
+        });
+      }
+      throw archiveErr;
+    }
 
     return NextResponse.json(data, {
       headers: {
@@ -108,9 +128,25 @@ export async function GET(request: Request) {
     });
   } catch (err: any) {
     console.error("Failed to load archive data:", err);
+    const outage = isDatabaseOutageError(err);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "ML Archive DB Outage"
+        : "ML Archive Endpoint Error",
+      message: err?.message || String(err || "Unknown error"),
+      path: "/api/ml-archive",
+      statusCode: outage ? 503 : 500,
+      details: err?.stack,
+    });
     return NextResponse.json(
-      { error: "Failed to load archive data" },
-      { status: 500 }
+      {
+        error: outage
+          ? "Historical archive feed is temporarily reconnecting."
+          : "Failed to load archive data",
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+      },
+      { status: outage ? 503 : 500 }
     );
   }
 }

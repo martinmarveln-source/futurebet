@@ -1,6 +1,8 @@
 // @ts-nocheck
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 const leagueTableCache = new Map();
 async function hasCompareAccessByUserId(userId) {
@@ -34,12 +36,27 @@ async function hasCompareAccessByUserId(userId) {
 }
 
 export async function GET(req) {
+  let staleFallbackTable = null;
   try {
     const { searchParams } = new URL(req.url);
 
     const country = searchParams.get("country") || "";
     const league = searchParams.get("league") || "";
     const isCompareRequest = searchParams.get("compare") === "true";
+
+    // Clean helper for normalization
+    const clean = (v) => String(v || "").trim();
+    const normalize = (v) => clean(v).toLowerCase().replace(/\s+/g, "-");
+
+    const normCountry = normalize(country);
+    const normLeague = normalize(league);
+
+    const LEAGUE_CACHE_TTL = 3 * 60 * 1000;
+    const cacheKey = `${normCountry}|${normLeague}`;
+    const cachedEntry = leagueTableCache.get(cacheKey);
+    if (cachedEntry?.table) {
+      staleFallbackTable = cachedEntry.table;
+    }
 
     if (isCompareRequest) {
       const session = await auth();
@@ -56,16 +73,7 @@ export async function GET(req) {
         );
       }
     }
-    // Clean helper for normalization
-    const clean = (v) => String(v || "").trim();
-    const normalize = (v) => clean(v).toLowerCase().replace(/\s+/g, "-");
 
-    const normCountry = normalize(country);
-    const normLeague = normalize(league);
-
-    const LEAGUE_CACHE_TTL = 3 * 60 * 1000;
-    const cacheKey = `${normCountry}|${normLeague}`;
-    const cachedEntry = leagueTableCache.get(cacheKey);
     if (cachedEntry && Date.now() - cachedEntry.ts < LEAGUE_CACHE_TTL) {
       return Response.json({ success: true, table: cachedEntry.table }, { status: 200 });
     }
@@ -114,13 +122,37 @@ export async function GET(req) {
       if (firstKey) leagueTableCache.delete(firstKey);
     }
     leagueTableCache.set(cacheKey, { table: sorted, ts: Date.now() });
+    void warmTelegramAlertConfig().catch(() => {});
 
     return Response.json({ success: true, table: sorted }, { status: 200 });
   } catch (error) {
     console.error("League table error:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "League Table DB Reconnecting"
+        : "League Table Endpoint Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/league-table",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
+    if (staleFallbackTable && Array.isArray(staleFallbackTable) && staleFallbackTable.length > 0) {
+      return Response.json(
+        { success: true, table: staleFallbackTable, stale: true },
+        { status: 200 },
+      );
+    }
     return Response.json(
-      { success: false, error: "Failed to fetch table" },
-      { status: 500 },
+      {
+        success: false,
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+        error: outage
+          ? "League standings are temporarily reconnecting. Please try again shortly."
+          : "Failed to fetch table",
+      },
+      { status: outage ? 503 : 500 },
     );
   }
 }

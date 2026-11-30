@@ -27,6 +27,7 @@ import useUserPermissions from "@/hooks/useUserPermissions";
 import useBetslipStore from "@/store/betslipStore";
 import UpgradeButton from "@/components/Dashboard/UpgradeButton";
 import { formatSlipLeague } from "@/utils/matchUtils";
+import { SilentErrorReporter } from "@/components/FriendlyErrorView";
 
 /* =====================================================================================
   VIP: chance% -> odds helpers
@@ -1681,17 +1682,19 @@ export default function VipPick({ darkMode = false }) {
 
         <Card darkMode={darkMode}>
           <div className="p-6">
-            <div className="text-rose-500 font-semibold">
-              Failed to load VIP picks
+            <SilentErrorReporter title="VIP Picks Feed Interrupted" error={error} />
+            <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400 font-bold">
+              <Wifi size={17} />
+              <span>VIP Picks Reconnecting</span>
             </div>
 
             <div
               className={cn(
-                "text-sm mt-1",
+                "text-sm mt-1.5",
                 darkMode ? "text-gray-300" : "text-gray-600",
               )}
             >
-              {String(error?.message || "")}
+              Our VIP prediction feed is temporarily syncing live statistics. Our team has been notified automatically — please retry or use saved picks below.
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2">

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 
 export const dynamic = "force-dynamic";
 
@@ -120,9 +121,26 @@ export async function GET(request: Request) {
     );
   } catch (error: any) {
     console.error("Countries stats error:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "Stats Countries DB Reconnecting"
+        : "Stats Countries Endpoint Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/stats/countries",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
     return NextResponse.json(
-      { success: false, error: "Failed to fetch countries." },
-      { status: 500 }
+      {
+        success: false,
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+        error: outage
+          ? "Country statistics are temporarily reconnecting. Please retry shortly."
+          : "Failed to load countries.",
+      },
+      { status: outage ? 503 : 500 }
     );
   }
 }

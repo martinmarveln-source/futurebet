@@ -110,6 +110,7 @@ export function ExploreTab({
         sortBy={sortBy}
         isPro={isPro}
         activeMarket={activeMarket}
+        onRetry={refetch}
       />
 
       <div className="mt-8">

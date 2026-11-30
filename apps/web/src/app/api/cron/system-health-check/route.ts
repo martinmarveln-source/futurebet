@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import sql from "@/app/api/utils/sql";
+import { resolveTelegramAlertConfig, sendTelegramMessage } from "@/lib/telegram";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -39,8 +41,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  let fallbackAlertCfg: { botToken: string; chatId: string } | null = null;
   try {
-    // 1. Get admin telegram credentials for the report
+    // 1. Get admin telegram credentials (prefers DB, falls back to sticky cache / env vars)
     const admins = await sql`
       SELECT up.telegram_bot_token, up.telegram_chat_id
       FROM user_preferences up
@@ -51,13 +54,21 @@ export async function GET(request: Request) {
         AND up.telegram_chat_id IS NOT NULL 
         AND up.telegram_chat_id != ''
       LIMIT 1
-    `;
+    `.catch(() => []);
 
-    if (admins.length === 0) {
+    const dbToken = String(admins?.[0]?.telegram_bot_token || "").trim();
+    const dbChatId = String(admins?.[0]?.telegram_chat_id || "").trim();
+    const alertCfg =
+      dbToken && dbChatId
+        ? { botToken: dbToken, chatId: dbChatId }
+        : await resolveTelegramAlertConfig();
+    fallbackAlertCfg = alertCfg;
+
+    if (!alertCfg?.botToken || !alertCfg?.chatId) {
       return NextResponse.json({ error: "No admin configured with Telegram credentials." }, { status: 400 });
     }
 
-    const { telegram_bot_token, telegram_chat_id } = admins[0];
+    const { botToken: telegram_bot_token, chatId: telegram_chat_id } = alertCfg;
 
     // 2. Determine base URL for pinging
     const protocol = request.headers.get("x-forwarded-proto") || "https";
@@ -130,10 +141,10 @@ ${syncedTodayCount === 0 ? "🚨 *CRITICAL:* The Match Sync cron has not run tod
     `.trim();
 
     // 6. Send to Telegram
-    const ok = await sendTelegram(telegram_bot_token, telegram_chat_id, report);
+    const result = await sendTelegramMessage(telegram_bot_token, telegram_chat_id, report, "Markdown");
 
-    if (!ok) {
-      throw new Error("Failed to send Telegram message");
+    if (!result.ok) {
+      throw new Error(result.description || "Failed to send Telegram message");
     }
 
     return NextResponse.json({ 
@@ -144,6 +155,21 @@ ${syncedTodayCount === 0 ? "🚨 *CRITICAL:* The Match Sync cron has not run tod
     });
   } catch (error: any) {
     console.error("Health check error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    void reportIssueToTelegram(
+      {
+        source: "cron",
+        title: isDatabaseOutageError(error)
+          ? "Health Check Cron DB Reconnecting"
+          : "Health Check Cron Failed",
+        message: error?.message || String(error || "Unknown health check error"),
+        path: "/api/cron/system-health-check",
+        statusCode: 500,
+        details: error?.stack,
+      },
+      fallbackAlertCfg?.botToken && fallbackAlertCfg?.chatId
+        ? { getConfig: async () => fallbackAlertCfg! }
+        : undefined
+    );
+    return NextResponse.json({ error: "Health check encountered an error." }, { status: 500 });
   }
 }

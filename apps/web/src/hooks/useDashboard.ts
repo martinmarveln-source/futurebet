@@ -89,10 +89,10 @@ export default function useDashboard() {
     queryKey: ["ml-archive-data"],
     queryFn: async () => {
       const response = await fetch("/api/ml-archive");
-      if (response.status === 403) {
+      if (response.status === 403 || response.status === 503 || response.status >= 500) {
         return [];
       }
-      if (!response.ok) throw new Error("Failed to fetch archive data");
+      if (!response.ok) return [];
       const res = await response.json();
       if (res && res.code === "PREMIUM_REQUIRED") {
         return [];

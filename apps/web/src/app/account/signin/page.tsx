@@ -63,6 +63,8 @@ function MainComponent() {
       Verification: "Your sign-in link has expired.",
       "EMAIL_NOT_VERIFIED": "Please verify your email before signing in.",
       "Email not verified": "Please verify your email before signing in.",
+      SERVICE_UNAVAILABLE:
+        "Sign-in service is temporarily reconnecting. Our team has been notified — please try again shortly.",
     }),
     [],
   );
@@ -91,10 +93,18 @@ function MainComponent() {
           redirect: true,
         });
       } catch (err) {
+        const mapped = errorMessages[err.message];
+        const raw = String(err?.message || "");
+        const isOutage =
+          raw === "SERVICE_UNAVAILABLE" ||
+          raw.toLowerCase().includes("reconnecting") ||
+          raw.toLowerCase().includes("exceeded the quota") ||
+          raw.toLowerCase().includes("failed to fetch");
         setError(
-          errorMessages[err.message] ||
-            err.message ||
-            "Something went wrong. Please try again.",
+          mapped ||
+            (isOutage
+              ? errorMessages.SERVICE_UNAVAILABLE
+              : raw || "Something went wrong. Please try again."),
         );
         setLoading(false);
       }
@@ -151,10 +161,11 @@ function MainComponent() {
           {error && (
             <div
               role="alert"
-              className="
-                rounded-xl border border-red-200 bg-red-50 px-4 py-3
-                text-sm text-red-600
-              "
+              className={
+                error.toLowerCase().includes("reconnecting")
+                  ? "rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+                  : "rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600"
+              }
             >
               {error}
             </div>

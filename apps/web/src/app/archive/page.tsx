@@ -5,12 +5,13 @@ import { format, subDays } from "date-fns";
 import { ChevronLeft, Calendar as CalendarIcon, Loader2, Lock, CheckCircle2, XCircle, MinusCircle, Trophy, Activity, Target } from "lucide-react";
 import Link from "next/link";
 import { getRecommendedMarket } from "@/utils/pickEngine";
+import { ReconnectNoticeCard } from "@/components/FriendlyErrorView";
 
 export default function ArchivePage() {
   const [selectedDate, setSelectedDate] = useState<Date>(subDays(new Date(), 1));
   const dateStr = format(selectedDate, "yyyy-MM-dd");
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["archive-matches", dateStr],
     queryFn: async () => {
       const res = await fetch(`/api/archive?date=${dateStr}`);
@@ -213,7 +214,15 @@ export default function ArchivePage() {
         </div>
 
         {/* Content */}
-        {isLoading ? (
+        {error ? (
+          <ReconnectNoticeCard
+            title="Past Results Reconnecting"
+            description="Our historical match archive is temporarily reconnecting. Our team has been notified — please retry in a moment."
+            error={error}
+            reportTitle="Past Results Archive Unavailable"
+            onRetry={() => refetch()}
+          />
+        ) : isLoading ? (
           <div className="flex flex-col items-center justify-center py-20">
             <Loader2 className="w-8 h-8 animate-spin text-blue-500 mb-4" />
             <p className="text-slate-500 font-medium">Loading historical data...</p>

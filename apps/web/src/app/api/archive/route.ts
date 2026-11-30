@@ -5,6 +5,8 @@ import {
   parseFtScore,
   syncMissedScoresFromSheet,
 } from "@/lib/settlement";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 function hydrateArchiveRow(r: any) {
   const raw = r?.raw_data && typeof r.raw_data === "object" ? r.raw_data : {};
@@ -139,6 +141,8 @@ export async function GET(request: Request) {
       } catch (_) {}
     }
 
+    void warmTelegramAlertConfig().catch(() => {});
+
     return Response.json({
       matches: matchesWithResults,
       count: matchesWithResults.length,
@@ -147,6 +151,25 @@ export async function GET(request: Request) {
     });
   } catch (error: any) {
     console.error("GET /api/archive error:", error);
-    return Response.json({ error: "Internal Server Error", details: error.message }, { status: 500 });
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "Past Results Archive DB Reconnecting"
+        : "GET /api/archive Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/archive",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
+    return Response.json(
+      {
+        error: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR",
+        message: outage
+          ? "Historical match archive is temporarily reconnecting. Please retry in a moment."
+          : "Unable to load past results right now.",
+      },
+      { status: outage ? 503 : 500 }
+    );
   }
 }

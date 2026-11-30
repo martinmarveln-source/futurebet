@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { LineChart, Line, XAxis, YAxis, Tooltip as RechartsTooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import UpgradeButton from "./UpgradeButton";
+import { SilentErrorReporter } from "@/components/FriendlyErrorView";
 
 function cn(...c: any[]) {
   return c.filter(Boolean).join(" ");
@@ -218,7 +219,7 @@ export function BacktestingSandbox({ darkMode }: { darkMode?: boolean }) {
           {dataLoading
             ? "Syncing vault…"
             : isError
-            ? "Connection error"
+            ? "Reconnecting vault…"
             : `${archiveData.length} matches indexed`}
         </div>
       </div>
@@ -228,15 +229,16 @@ export function BacktestingSandbox({ darkMode }: { darkMode?: boolean }) {
           className={cn(
             "mx-6 mt-6 px-4 py-3 rounded-xl border flex items-center gap-3 text-sm font-bold",
             darkMode
-              ? "bg-rose-500/10 border-rose-500/20 text-rose-300"
-              : "bg-rose-50 border-rose-200 text-rose-700"
+              ? "bg-amber-500/10 border-amber-500/20 text-amber-200"
+              : "bg-amber-50 border-amber-200 text-amber-800"
           )}
         >
+          <SilentErrorReporter title="Sandbox Archive Sync Interrupted" error={error} />
           <AlertTriangle size={18} className="shrink-0" />
           <span>
             {(error as any)?.code === "PREMIUM_REQUIRED"
               ? "Your session no longer has premium access. Refresh or re-subscribe to continue."
-              : "Couldn't load the archive right now. Try again shortly."}
+              : "Historical archive sync is reconnecting cleanly. Our team has been notified — please retry in a moment."}
           </span>
         </div>
       )}

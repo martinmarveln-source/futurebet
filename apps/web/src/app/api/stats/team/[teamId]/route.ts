@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import sql from "../../../utils/sql";
 import { auth } from "@/auth";
 import { hasPremiumAccess } from "@/utils/premium";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -363,9 +365,29 @@ export async function GET(
       };
     }
 
+    void warmTelegramAlertConfig().catch(() => {});
+
     return NextResponse.json({ success: true, isPremium, ...responseData });
   } catch (error: any) {
     console.error("Team stats error:", error);
-    return NextResponse.json({ success: false, error: "Failed to fetch team stats." }, { status: 500 });
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage ? "Team Stats DB Reconnecting" : "Team Stats Endpoint Error",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/stats/team",
+      statusCode: outage ? 503 : 500,
+      details: error?.stack,
+    });
+    return NextResponse.json(
+      {
+        success: false,
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+        error: outage
+          ? "Team statistics are temporarily reconnecting. Please try again shortly."
+          : "Failed to fetch team stats.",
+      },
+      { status: outage ? 503 : 500 }
+    );
   }
 }

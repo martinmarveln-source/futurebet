@@ -2,12 +2,15 @@ import crypto from "crypto";
 import sql from "@/app/api/utils/sql";
 
 const BOT_CACHE_TTL = 5 * 60 * 1000;
+const ALERT_CONFIG_STICKY_TTL = 24 * 60 * 60 * 1000;
 
 let sharedTokenCache: { token: string; ts: number } = { token: "", ts: 0 };
+let alertChatCache: { chatId: string; ts: number } = { chatId: "", ts: 0 };
 const botUsernameCache = new Map<string, { username: string; ts: number }>();
 
 export function invalidateSharedBotCache() {
   sharedTokenCache = { token: "", ts: 0 };
+  alertChatCache = { chatId: "", ts: 0 };
 }
 
 export async function ensureTelegramPreferencesSchema() {
@@ -142,4 +145,87 @@ export async function sendTelegramMessage(
   } catch (err: any) {
     return { ok: false, description: err?.message || "Telegram network error" };
   }
+}
+
+/**
+ * Resolves Telegram bot token + target alert channel/chat ID using env vars first,
+ * then sticky in-memory cache, and finally Postgres admin preferences when healthy.
+ * Caching ensures error notifications STILL work even if Postgres later hits a quota/outage.
+ */
+export async function resolveTelegramAlertConfig(): Promise<{
+  botToken: string;
+  chatId: string;
+}> {
+  const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || "";
+  const envChatId =
+    process.env.TELEGRAM_ERROR_CHANNEL_ID?.trim() ||
+    process.env.TELEGRAM_ALERT_CHANNEL_ID?.trim() ||
+    process.env.TELEGRAM_CHANNEL_ID?.trim() ||
+    process.env.TELEGRAM_ADMIN_CHAT_ID?.trim() ||
+    process.env.TELEGRAM_CHAT_ID?.trim() ||
+    "";
+
+  if (envToken && envChatId) {
+    sharedTokenCache = { token: envToken, ts: Date.now() };
+    alertChatCache = { chatId: envChatId, ts: Date.now() };
+    return { botToken: envToken, chatId: envChatId };
+  }
+
+  const now = Date.now();
+  const cachedToken =
+    envToken ||
+    (sharedTokenCache.token && now - sharedTokenCache.ts < ALERT_CONFIG_STICKY_TTL
+      ? sharedTokenCache.token
+      : "");
+  const cachedChat =
+    envChatId ||
+    (alertChatCache.chatId && now - alertChatCache.ts < ALERT_CONFIG_STICKY_TTL
+      ? alertChatCache.chatId
+      : "");
+
+  if (cachedToken && cachedChat && now - Math.min(sharedTokenCache.ts, alertChatCache.ts) < BOT_CACHE_TTL) {
+    return { botToken: cachedToken, chatId: cachedChat };
+  }
+
+  try {
+    const rows = await sql`
+      SELECT up.telegram_bot_token, up.telegram_chat_id
+      FROM user_preferences up
+      JOIN auth_users au ON au.id = up.user_id
+      WHERE au.user_role = 'admin'
+        AND ((up.telegram_bot_token IS NOT NULL AND TRIM(up.telegram_bot_token) != '')
+          OR (up.telegram_chat_id IS NOT NULL AND TRIM(up.telegram_chat_id) != ''))
+      ORDER BY up.updated_at DESC NULLS LAST
+      LIMIT 3
+    `;
+    let dbToken = "";
+    let dbChat = "";
+    for (const r of rows || []) {
+      const t = String(r?.telegram_bot_token || "").trim();
+      const c = String(r?.telegram_chat_id || "").trim();
+      if (!dbToken && t) dbToken = t;
+      if (!dbChat && c) dbChat = c;
+    }
+
+    const finalToken = envToken || dbToken || cachedToken;
+    const finalChat = envChatId || dbChat || cachedChat;
+    if (finalToken) sharedTokenCache = { token: finalToken, ts: Date.now() };
+    if (finalChat) alertChatCache = { chatId: finalChat, ts: Date.now() };
+    return { botToken: finalToken, chatId: finalChat };
+  } catch {
+    return { botToken: cachedToken, chatId: cachedChat };
+  }
+}
+
+let lastWarmAttemptAt = 0;
+
+/** Lightweight background cache warmer triggered during healthy traffic. */
+export async function warmTelegramAlertConfig(): Promise<void> {
+  const now = Date.now();
+  if (now - lastWarmAttemptAt < BOT_CACHE_TTL) return;
+  if (sharedTokenCache.token && alertChatCache.chatId && now - sharedTokenCache.ts < BOT_CACHE_TTL) {
+    return;
+  }
+  lastWarmAttemptAt = now;
+  await resolveTelegramAlertConfig();
 }

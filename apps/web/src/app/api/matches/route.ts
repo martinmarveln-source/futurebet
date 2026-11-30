@@ -4,6 +4,8 @@ import { auth } from "@/auth";
 import { computeIntelligence } from "@/utils/intelligenceEngine";
 import { getRecommendedMarket, parsePredictedScore, getOddsForRecommendation } from "@/utils/pickEngine";
 import { getMatchesCacheVersion, parseFtScore } from "@/lib/settlement";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { warmTelegramAlertConfig } from "@/lib/telegram";
 
 /* -------------------------------------------------------------------------- */
 /*                                  CACHE                                     */
@@ -894,13 +896,25 @@ async function fetchMatchesFromSheet(includeAll = false) {
     }
   } catch (dbErr: any) {
     console.error("DB fetch failed:", dbErr.message);
+    void reportIssueToTelegram({
+      source: "server",
+      title: isDatabaseOutageError(dbErr)
+        ? "Matches DB Reconnecting"
+        : "Matches DB Query Failed",
+      message: dbErr?.message || "Failed to fetch matches from database.",
+      path: "/api/matches",
+      statusCode: 503,
+      details: dbErr?.stack,
+    });
     return {
       matches: [],
       summary: {
         total: 0,
         valid: 0,
-        message: "Failed to fetch matches from database.",
+        message:
+          "Match feed is temporarily reconnecting. Our team has been notified — please retry in a moment.",
         source: "database",
+        serviceDegraded: true,
       },
     };
   }
@@ -1283,6 +1297,17 @@ async function getCachedMatchesPayload(includeAll = false, forceRefresh = false)
     const fetchVersion = getMatchesCacheVersion();
     const base = await fetchMatchesFromSheet(includeAll);
 
+    if (base?.summary?.serviceDegraded && entry.payload?.matches?.length > 0) {
+      return {
+        ...entry.payload,
+        summary: {
+          ...(entry.payload.summary || {}),
+          stale: true,
+          serviceDegraded: true,
+        },
+      };
+    }
+
     const enrichedMatches = base.matches.map((m) => {
       const recommended = getRecommendedMarket(m);
       const predictedScore = parsePredictedScore(m?.cScore || m?.predictedScore);
@@ -1341,7 +1366,39 @@ export async function GET(request) {
     const isCompareRequest = url.searchParams.get("compare") === "true";
 
     const session = await auth();
-    const exportAccess = await getExportAccessForUserId(session?.user?.id);
+    let exportAccess = {
+      tier: "free",
+      compareAccess: false,
+      basicRemaining: 0,
+      proRemaining: 0,
+      monthKey: getMonthKey(),
+    };
+    try {
+      if (session?.user?.id) {
+        exportAccess = await getExportAccessForUserId(session.user.id);
+      }
+    } catch (accessErr: any) {
+      console.warn("[Matches] exportAccess lookup degraded:", accessErr?.message);
+      void reportIssueToTelegram({
+        source: "server",
+        title: isDatabaseOutageError(accessErr)
+          ? "Matches User Tier Lookup Reconnecting"
+          : "Matches User Tier Lookup Error",
+        message: accessErr?.message || String(accessErr || "Tier lookup failed"),
+        path: "/api/matches",
+        statusCode: 503,
+      });
+      if (isCompareRequest) {
+        return Response.json(
+          {
+            error: "SERVICE_UNAVAILABLE",
+            message:
+              "Team Compare is temporarily reconnecting. Our team has been notified — please retry shortly.",
+          },
+          { status: 503 },
+        );
+      }
+    }
 
     if (isCompareRequest && !exportAccess?.compareAccess) {
       return Response.json(
@@ -1449,6 +1506,8 @@ export async function GET(request) {
       });
     }
 
+    void warmTelegramAlertConfig().catch(() => {});
+
     return Response.json(
       {
         matches: finalMatches,
@@ -1463,14 +1522,26 @@ export async function GET(request) {
     );
   } catch (error) {
     console.error("GET /api/matches error:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage
+        ? "GET /api/matches DB Reconnecting"
+        : "GET /api/matches Endpoint Error",
+      message: (error as any)?.message || String(error || "Unknown error"),
+      path: "/api/matches",
+      statusCode: outage ? 503 : 500,
+      details: (error as any)?.stack,
+    });
 
     return Response.json(
       {
-        error: "INTERNAL_SERVER_ERROR",
-        message:
-          error.message || "Something went wrong while fetching matches.",
+        error: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR",
+        message: outage
+          ? "Match feed is temporarily reconnecting. Our team has been notified — please retry shortly."
+          : "Something went wrong while fetching matches.",
       },
-      { status: 500 },
+      { status: outage ? 503 : 500 },
     );
   }
 }

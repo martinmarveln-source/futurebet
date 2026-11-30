@@ -33,6 +33,7 @@ import {
   Check,
 } from "lucide-react";
 import UpgradeButton from "./UpgradeButton";
+import { ReconnectNoticeCard } from "@/components/FriendlyErrorView";
 import { TacticalPitchVisualizer } from "./TacticalPitchVisualizer";
 import useBetslipStore from "@/store/betslipStore";
 import { toast } from "sonner";
@@ -2234,6 +2235,7 @@ export default function TeamCompare({ darkMode = false }) {
     data: matchesData = [],
     isLoading: matchesLoading,
     error: matchesError,
+    refetch: retryMatchesFetch,
   } = useQuery({
     queryKey: ["compare-matches", "all"],
     queryFn: fetchMatches,
@@ -3068,27 +3070,14 @@ export default function TeamCompare({ darkMode = false }) {
   if (matchesError && !compareAccessDenied) {
     return (
       <PremiumShell darkMode={darkMode}>
-        <div
-          className={cn(
-            "rounded-3xl border p-5 sm:p-6",
-            darkMode
-              ? "border-rose-400/20 bg-rose-500/10"
-              : "border-rose-200 bg-rose-50"
-          )}
-        >
-          <div className="mb-2 flex items-center gap-2">
-            <AlertTriangle size={16} className="text-rose-500" />
-            <span className="font-bold">Unable to load Team Compare</span>
-          </div>
-          <p
-            className={cn(
-              "text-sm",
-              darkMode ? "text-gray-300" : "text-gray-700"
-            )}
-          >
-            Please refresh the page or try again shortly.
-          </p>
-        </div>
+        <ReconnectNoticeCard
+          title="Team Compare Reconnecting"
+          description="Head-to-head match data is temporarily syncing. Our team has been automatically notified — please retry shortly."
+          error={matchesError}
+          reportTitle="Team Compare Data Interrupted"
+          darkMode={darkMode}
+          onRetry={() => retryMatchesFetch()}
+        />
       </PremiumShell>
     );
   }

@@ -14,7 +14,22 @@ export default function useAuth() {
           }
         }
       });
-      if (error) throw new Error(error.message || "CredentialsSignin");
+      if (error) {
+        const msg = String(error.message || "");
+        const lower = msg.toLowerCase();
+        if (
+          (error as any).code === "SERVICE_UNAVAILABLE" ||
+          (error as any).status === 503 ||
+          (error as any).status >= 500 ||
+          lower.includes("temporarily reconnecting") ||
+          lower.includes("exceeded the quota") ||
+          lower.includes("service_unavailable") ||
+          lower.includes("failed to fetch")
+        ) {
+          throw new Error("SERVICE_UNAVAILABLE");
+        }
+        throw new Error(error.message || "CredentialsSignin");
+      }
       return data;
     },
     signUpWithCredentials: async (credentials: any) => {
@@ -30,7 +45,22 @@ export default function useAuth() {
           }
         }
       });
-      if (error) throw new Error(error.message || "EmailCreateAccount");
+      if (error) {
+        const msg = String(error.message || "");
+        const lower = msg.toLowerCase();
+        if (
+          (error as any).code === "SERVICE_UNAVAILABLE" ||
+          (error as any).status === 503 ||
+          (error as any).status >= 500 ||
+          lower.includes("temporarily reconnecting") ||
+          lower.includes("exceeded the quota") ||
+          lower.includes("service_unavailable") ||
+          lower.includes("failed to fetch")
+        ) {
+          throw new Error("SERVICE_UNAVAILABLE");
+        }
+        throw new Error(error.message || "EmailCreateAccount");
+      }
       
       return data;
     },
