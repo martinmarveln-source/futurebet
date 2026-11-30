@@ -4,6 +4,7 @@ import {
   applyMissedScoresToDb,
   syncMissedScoresFromSheet,
 } from '@/lib/settlement';
+import { isDatabaseOutageError, reportIssueToTelegram } from '@/lib/errorAlert';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -101,6 +102,16 @@ export async function GET(req: Request) {
     });
   } catch (error: any) {
     console.error('Error fetching missing scores:', error);
+    void reportIssueToTelegram({
+      source: 'cron',
+      title: isDatabaseOutageError(error)
+        ? 'Missing Scores Cron DB Reconnecting'
+        : 'Missing Scores Cron Failed',
+      message: error?.message || String(error || 'Internal Server Error'),
+      path: '/api/cron/missing-scores',
+      statusCode: 500,
+      details: error?.stack,
+    });
     return new Response('Internal Server Error', { status: 500 });
   }
 }
@@ -121,6 +132,16 @@ export async function POST(req: Request) {
     return Response.json({ success: true, ...sheetResult });
   } catch (error: any) {
     console.error('POST /api/cron/missing-scores error:', error);
+    void reportIssueToTelegram({
+      source: 'cron',
+      title: isDatabaseOutageError(error)
+        ? 'POST Missing Scores Cron DB Reconnecting'
+        : 'POST Missing Scores Cron Failed',
+      message: error?.message || String(error || 'Internal Server Error'),
+      path: '/api/cron/missing-scores',
+      statusCode: 500,
+      details: error?.stack,
+    });
     return Response.json({ error: error?.message || 'Internal Server Error' }, { status: 500 });
   }
 }

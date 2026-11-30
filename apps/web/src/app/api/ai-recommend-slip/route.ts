@@ -8,6 +8,8 @@ import {
   normalizeLegMarketOption,
 } from "@/lib/gemini";
 import { analyzeMatchOutliers } from "@/utils/outlierEngine";
+import { getTeamStatsForMatches } from "@/lib/teamStatsCache";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 interface RecommendConfig {
   minMatches: number;
@@ -114,11 +116,14 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const [userRecord] = await sql`
-      SELECT user_role FROM auth_users WHERE id = ${session.user.id} LIMIT 1
-    `;
-    const role = String(userRecord?.user_role || "free").toLowerCase();
-    if (role !== "admin") {
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+    if (!tierSnap.isAdmin) {
       return NextResponse.json({ error: "Admin access required" }, { status: 403 });
     }
 
@@ -184,24 +189,10 @@ export async function POST(req: Request) {
     const topEntries = candidateEntries.slice(0, 40);
     const topMatches = topEntries.map((e) => e.row);
 
-    // ── League/team historical stats ───────────────────────────────────────
-    const teamStatsMap = new Map<string, any>();
+    // ── League/team historical stats (filtered + 30-min cached) ─────────────
+    let teamStatsMap = new Map<string, any>();
     try {
-      const stats = await sql`
-        SELECT team, market_stats FROM league_table_cache WHERE market_stats IS NOT NULL
-      `;
-      for (const row of stats) {
-        if (!row.team || !row.market_stats) continue;
-        let ms = row.market_stats;
-        if (typeof ms === "string") {
-          try {
-            ms = JSON.parse(ms);
-          } catch {
-            ms = {};
-          }
-        }
-        teamStatsMap.set(row.team.trim().toLowerCase(), ms);
-      }
+      teamStatsMap = await getTeamStatsForMatches(sql, topMatches);
     } catch (e) {
       console.warn("Could not fetch team stats:", e);
     }

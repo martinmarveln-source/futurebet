@@ -2,27 +2,14 @@ import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
 import webpush from "web-push";
 import { getOddsForPick } from "../../utils/oddsMath";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 // Configure web-push with VAPID keys from environment variables
 const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
 const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || "";
 
 // VAPID keys will be configured inside the GET handler to catch initialization errors
-
-// Ensure the push_subscriptions table exists (failsafe)
-async function ensureSubscriptionsTable() {
-  await sql`
-    CREATE TABLE IF NOT EXISTS push_subscriptions (
-      id BIGSERIAL PRIMARY KEY,
-      user_id UUID NOT NULL,
-      endpoint TEXT NOT NULL,
-      p256dh TEXT NOT NULL,
-      auth TEXT NOT NULL,
-      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(user_id, endpoint)
-    )
-  `;
-}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -54,12 +41,55 @@ export async function GET(request: Request) {
   }
 
   try {
-    await ensureSubscriptionsTable();
-
-    // 1. Fetch today's high-value matches
+    // 1. Fetch today's high-value matches (project only needed fields instead of full raw_data)
     const today = new Date().toISOString().split("T")[0];
     const rawMatches = await sql`
-      SELECT * FROM matches_cache 
+      SELECT
+        home_team,
+        away_team,
+        guide,
+        chance,
+        rating,
+        match_time,
+        jsonb_strip_nulls(jsonb_build_object(
+          'hPts', raw_data->'hPts',
+          'aPts', raw_data->'aPts',
+          'homeOdds', raw_data->'homeOdds',
+          'home_odds', raw_data->'home_odds',
+          'hWin', raw_data->'hWin',
+          'awayOdds', raw_data->'awayOdds',
+          'away_odds', raw_data->'away_odds',
+          'aWin', raw_data->'aWin',
+          'drawOdds', raw_data->'drawOdds',
+          'draw_odds', raw_data->'draw_odds',
+          'hDraw', raw_data->'hDraw',
+          'dc1X', raw_data->'dc1X',
+          'dc12', raw_data->'dc12',
+          'dcX2', raw_data->'dcX2',
+          'o15Odds', raw_data->'o15Odds',
+          'o15_odds', raw_data->'o15_odds',
+          'u15Odds', raw_data->'u15Odds',
+          'u15_odds', raw_data->'u15_odds',
+          'o25Odds', raw_data->'o25Odds',
+          'o25_odds', raw_data->'o25_odds',
+          'ov25', raw_data->'ov25',
+          'u25Odds', raw_data->'u25Odds',
+          'u25_odds', raw_data->'u25_odds',
+          'un25', raw_data->'un25',
+          'o35Odds', raw_data->'o35Odds',
+          'o35_odds', raw_data->'o35_odds',
+          'u35Odds', raw_data->'u35Odds',
+          'u35_odds', raw_data->'u35_odds',
+          'o45Odds', raw_data->'o45Odds',
+          'o45_odds', raw_data->'o45_odds',
+          'u45Odds', raw_data->'u45Odds',
+          'u45_odds', raw_data->'u45_odds',
+          'bttsYesOdds', raw_data->'bttsYesOdds',
+          'btts_yes_odds', raw_data->'btts_yes_odds',
+          'bttsNoOdds', raw_data->'bttsNoOdds',
+          'btts_no_odds', raw_data->'btts_no_odds'
+        )) AS raw_data
+      FROM matches_cache 
       WHERE match_date = ${today}
         AND (guide IS NOT NULL AND guide != 'N/A')
         AND chance >= 65
@@ -84,6 +114,7 @@ export async function GET(request: Request) {
     });
 
     if (matches.length === 0) {
+      await recordCronHeartbeat(sql, "send-push-alerts", "matches=0");
       return NextResponse.json({ message: "No upcoming high-value matches found today. Skipping push alerts." });
     }
 
@@ -134,9 +165,10 @@ export async function GET(request: Request) {
     });
 
     // 3. Fetch all active subscriptions
-    const subscriptions = await sql`SELECT * FROM push_subscriptions`;
+    const subscriptions = await sql`SELECT endpoint, p256dh, auth FROM push_subscriptions`;
     
     if (subscriptions.length === 0) {
+      await recordCronHeartbeat(sql, "send-push-alerts", "subscriptions=0");
       return NextResponse.json({ message: "No active push subscriptions found." });
     }
 
@@ -168,6 +200,11 @@ export async function GET(request: Request) {
     });
 
     await Promise.all(pushPromises);
+    await recordCronHeartbeat(
+      sql,
+      "send-push-alerts",
+      `sent=${successCount}, failed=${failureCount}, matches=${matches.length}`
+    );
 
     return NextResponse.json({
       message: "Push alerts broadcast complete",
@@ -181,6 +218,16 @@ export async function GET(request: Request) {
 
   } catch (error: any) {
     console.error("Push Alert Cron Error:", error);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(error)
+        ? "Push Alert Cron DB Reconnecting"
+        : "Push Alert Cron Failed",
+      message: error?.message || String(error || "Unknown cron error"),
+      path: "/api/cron/send-push-alerts",
+      statusCode: 500,
+      details: error?.stack,
+    });
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }

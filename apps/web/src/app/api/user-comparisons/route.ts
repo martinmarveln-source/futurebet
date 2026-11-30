@@ -1,6 +1,7 @@
 // @ts-nocheck
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export async function GET(req) {
   try {
@@ -11,25 +12,13 @@ export async function GET(req) {
 
     const { user } = session;
 
-    // Check user permissions
-    const [userRecord] = await sql`
-      SELECT user_role, subscription_status, subscription_expires_at 
-      FROM auth_users 
-      WHERE id = ${user.id}
-    `;
-
-    // 🔥 UPGRADE: Hierarchical & Subscription-Aware Role Checking
-    const role = userRecord?.user_role || "free";
-    const subStatus = userRecord?.subscription_status || "free";
-    const subValid =
-      !userRecord?.subscription_expires_at ||
-      new Date(userRecord.subscription_expires_at) > new Date();
-
-    const isAdmin = role === "admin";
-    const isPremium =
-      isAdmin || role === "premium" || (subStatus === "premium" && subValid);
-    const isSilver =
-      isPremium || role === "silver" || (subStatus === "silver" && subValid);
+    const snap = await getUserTierSnapshot(sql, { id: user.id, email: user.email });
+    if (snap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isAdmin = snap.isAdmin;
+    const isPremium = snap.isPremium;
+    const isSilver = snap.isSilver;
 
     // Admin, Premium, and Silver users have unlimited access
     if (isSilver) {
@@ -80,25 +69,13 @@ export async function POST(req) {
     const { user } = session;
     const { matchData } = await req.json();
 
-    // Check user permissions
-    const [userRecord] = await sql`
-      SELECT user_role, subscription_status, subscription_expires_at 
-      FROM auth_users 
-      WHERE id = ${user.id}
-    `;
-
-    // 🔥 UPGRADE: Hierarchical & Subscription-Aware Role Checking
-    const role = userRecord?.user_role || "free";
-    const subStatus = userRecord?.subscription_status || "free";
-    const subValid =
-      !userRecord?.subscription_expires_at ||
-      new Date(userRecord.subscription_expires_at) > new Date();
-
-    const isAdmin = role === "admin";
-    const isPremium =
-      isAdmin || role === "premium" || (subStatus === "premium" && subValid);
-    const isSilver =
-      isPremium || role === "silver" || (subStatus === "silver" && subValid);
+    const snap = await getUserTierSnapshot(sql, { id: user.id, email: user.email });
+    if (snap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isAdmin = snap.isAdmin;
+    const isPremium = snap.isPremium;
+    const isSilver = snap.isSilver;
 
     // Admin, Premium, and Silver users have unlimited access - just track usage
     if (isSilver) {

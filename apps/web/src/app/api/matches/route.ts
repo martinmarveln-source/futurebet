@@ -6,12 +6,19 @@ import { getRecommendedMarket, parsePredictedScore, getOddsForRecommendation } f
 import { getMatchesCacheVersion, parseFtScore } from "@/lib/settlement";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import {
+  getCachedExportUsage,
+  getUserTierSnapshot,
+  createSuspendedResponse,
+  invalidateExportUsageCache,
+  setCachedExportUsage,
+} from "@/lib/userTierCache";
 
 /* -------------------------------------------------------------------------- */
 /*                                  CACHE                                     */
 /* -------------------------------------------------------------------------- */
 
-const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
+const CACHE_DURATION = 15 * 60 * 1000; // 15 minutes (auto-invalidated on DB score sync)
 const LOOKBACK_DAYS = 7; // Bounded rolling window for ?all=true (older matches use /archive)
 
 const matchesCache = {
@@ -601,60 +608,7 @@ function mapSheetRowToMatch(row) {
 /*                           ACCESS / EXPORT QUOTAS                           */
 /* -------------------------------------------------------------------------- */
 
-async function ensureExportUsageTable() {
-  await sql`
-    CREATE TABLE IF NOT EXISTS export_usage (
-      id BIGSERIAL PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      export_type TEXT NOT NULL,
-      month_key TEXT NOT NULL,
-      count INTEGER NOT NULL DEFAULT 0,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(user_id, export_type, month_key)
-    )
-  `;
-}
-
-async function getUserRecord(userId) {
-  if (!userId) return null;
-
-  const rows = await sql`
-    SELECT id, user_role, subscription_status, subscription_expires_at
-    FROM auth_users
-    WHERE id = ${userId}
-    LIMIT 1
-  `;
-
-  return rows?.[0] || null;
-}
-
-function resolveTier(user) {
-  const role = String(user?.user_role || "")
-    .toLowerCase()
-    .trim();
-  const sub = String(user?.subscription_status || "")
-    .toLowerCase()
-    .trim();
-  const expiresAt = user?.subscription_expires_at
-    ? new Date(user.subscription_expires_at)
-    : null;
-
-  const subscriptionActive = !expiresAt || expiresAt > new Date();
-
-  if (role === "admin") return "admin";
-  if (role === "pro") return "pro";
-
-  if (subscriptionActive && sub === "pro") return "pro";
-  if (subscriptionActive && sub === "premium") return "premium";
-  if (subscriptionActive && sub === "silver") return "silver";
-
-  return "free";
-}
-
 async function getUsageMap(userId, monthKey) {
-  await ensureExportUsageTable();
-
   const rows = await sql`
     SELECT export_type, count
     FROM export_usage
@@ -748,16 +702,22 @@ async function getExportAccessForUserId(userId) {
     return buildExportAccess("free", {}, getMonthKey());
   }
 
-  const user = await getUserRecord(userId);
-  const tier = resolveTier(user);
+  const key = String(userId);
   const monthKey = getMonthKey();
-  const usage = await getUsageMap(userId, monthKey);
+  const snap = await getUserTierSnapshot(sql, { id: key });
+  const tier = snap.tier;
+
+  let usage = getCachedExportUsage(key, monthKey);
+  if (!usage) {
+    usage = await getUsageMap(userId, monthKey);
+    setCachedExportUsage(key, monthKey, usage);
+  }
 
   return buildExportAccess(tier, usage, monthKey);
 }
 
 async function recordExportUsage(userId, exportType, monthKey) {
-  await ensureExportUsageTable();
+  invalidateExportUsageCache(String(userId));
 
   const rows = await sql`
     INSERT INTO export_usage (user_id, export_type, month_key, count)
@@ -1375,6 +1335,13 @@ export async function GET(request) {
     };
     try {
       if (session?.user?.id) {
+        const tierSnap = await getUserTierSnapshot(sql, {
+          id: session.user.id,
+          email: session.user.email,
+        });
+        if (tierSnap.isBanned) {
+          return createSuspendedResponse();
+        }
         exportAccess = await getExportAccessForUserId(session.user.id);
       }
     } catch (accessErr: any) {
@@ -1562,6 +1529,14 @@ export async function POST(request) {
         },
         { status: 401 },
       );
+    }
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
     }
 
     const body = await request.json();

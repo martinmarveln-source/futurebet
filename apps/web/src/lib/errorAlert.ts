@@ -13,14 +13,19 @@ export interface ErrorAlertPayload {
 
 const DEDUP_WINDOW_MS = 10 * 60 * 1000; // 10 minutes per distinct error signature
 const HOUR_WINDOW_MS = 60 * 60 * 1000;
-const MAX_ALERTS_PER_HOUR = 25;
+export const MAX_ALERTS_PER_HOUR = 12; // Hard ceiling per hour for non-critical alerts
+export const MAX_CRITICAL_ALERTS_PER_HOUR = 12; // Separate emergency ceiling for critical outage alerts
 
 const sentHistory = new Map<string, { lastSentAt: number; suppressedCount: number }>();
-let hourlyTimestamps: number[] = [];
+let hourlyNonCriticalTimestamps: number[] = [];
+let hourlyCriticalTimestamps: number[] = [];
+let lastCapSummaryAt = 0;
 
 export function resetErrorAlertStateForTests() {
   sentHistory.clear();
-  hourlyTimestamps = [];
+  hourlyNonCriticalTimestamps = [];
+  hourlyCriticalTimestamps = [];
+  lastCapSummaryAt = 0;
 }
 
 /** Escape HTML entities safely for Telegram HTML parse mode. */
@@ -88,13 +93,16 @@ export async function reportIssueToTelegram(
     sendMessage?: typeof sendTelegramMessage;
     nowMs?: number;
   }
-): Promise<{ sent: boolean; reason?: string }> {
+): Promise<{ sent: boolean; reason?: string; capSummarySent?: boolean }> {
   try {
     const now = deps?.nowMs ?? Date.now();
     const cleanTitle = sanitizeAlertText(payload.title || "System Issue", 120);
     const cleanMsg = sanitizeAlertText(payload.message || "Unexpected error", 450);
     const cleanPath = sanitizeAlertText(payload.path || "unknown", 140);
     const cleanDetails = sanitizeAlertText(payload.details || "", 700);
+    const severity =
+      payload.severity || (isDatabaseOutageError(cleanMsg) ? "critical" : "warning");
+    const isCritical = severity === "critical";
     const key =
       payload.dedupKey ||
       `${payload.source}|${cleanTitle}|${cleanMsg.slice(0, 80)}|${cleanPath}`;
@@ -106,9 +114,15 @@ export async function reportIssueToTelegram(
       return { sent: false, reason: "deduplicated" };
     }
 
-    // Hourly rate cap to protect Telegram channel from flood
-    hourlyTimestamps = hourlyTimestamps.filter((ts) => now - ts < HOUR_WINDOW_MS);
-    if (hourlyTimestamps.length >= MAX_ALERTS_PER_HOUR) {
+    // Prune rolling 1-hour windows separately for critical vs non-critical alerts
+    hourlyNonCriticalTimestamps = hourlyNonCriticalTimestamps.filter(
+      (ts) => now - ts < HOUR_WINDOW_MS
+    );
+    hourlyCriticalTimestamps = hourlyCriticalTimestamps.filter(
+      (ts) => now - ts < HOUR_WINDOW_MS
+    );
+
+    if (isCritical && hourlyCriticalTimestamps.length >= MAX_CRITICAL_ALERTS_PER_HOUR) {
       return { sent: false, reason: "rate_limited" };
     }
 
@@ -118,12 +132,35 @@ export async function reportIssueToTelegram(
       return { sent: false, reason: "telegram_not_configured" };
     }
 
+    const sender = deps?.sendMessage || sendTelegramMessage;
+
+    // Critical alerts bypass the non-critical hourly cap; non-critical emits 1 cap-hit summary per hour
+    if (!isCritical && hourlyNonCriticalTimestamps.length >= MAX_ALERTS_PER_HOUR) {
+      let capSummarySent = false;
+      if (!lastCapSummaryAt || now - lastCapSummaryAt >= HOUR_WINDOW_MS) {
+        const capNotice = [
+          `⚠️ <b>FutureBet Non-Critical Alert Cap Reached (${MAX_ALERTS_PER_HOUR}/hr)</b>`,
+          `Further warning/info alerts are muted for the rest of this hour window.`,
+          `<b>Latest muted alert:</b> ${escapeTelegramHtml(cleanTitle)} (<code>${escapeTelegramHtml(cleanPath)}</code>)`,
+          `Critical DB and outage alerts continue to bypass this cap.`,
+        ].join("\n");
+        const summaryRes = await sender(botToken, chatId, capNotice, "HTML");
+        if (summaryRes.ok) {
+          lastCapSummaryAt = now;
+          capSummarySent = true;
+        }
+      }
+      return {
+        sent: false,
+        reason: "rate_limited",
+        ...(capSummarySent ? { capSummarySent: true } : {}),
+      };
+    }
+
     const suppressedNote =
       prev && prev.suppressedCount > 0
         ? `\n<b>Repeat Count (since last alert):</b> ${prev.suppressedCount}`
         : "";
-
-    const severity = payload.severity || (isDatabaseOutageError(cleanMsg) ? "critical" : "warning");
     const icon = severity === "critical" ? "🚨" : severity === "warning" ? "⚠️" : "ℹ️";
     const watTime = new Intl.DateTimeFormat("en-GB", {
       timeZone: "Africa/Lagos",
@@ -149,11 +186,14 @@ export async function reportIssueToTelegram(
       `<b>Time (WAT):</b> ${escapeTelegramHtml(watTime)}`,
     ].filter(Boolean);
 
-    const sender = deps?.sendMessage || sendTelegramMessage;
     const result = await sender(botToken, chatId, lines.join("\n"), "HTML");
     if (result.ok) {
       sentHistory.set(key, { lastSentAt: now, suppressedCount: 0 });
-      hourlyTimestamps.push(now);
+      if (isCritical) {
+        hourlyCriticalTimestamps.push(now);
+      } else {
+        hourlyNonCriticalTimestamps.push(now);
+      }
       return { sent: true };
     }
     return { sent: false, reason: result.description || "telegram_send_failed" };

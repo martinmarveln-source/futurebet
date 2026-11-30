@@ -11,6 +11,8 @@ import { auth } from "@/lib/auth";
 import { toNextJsHandler } from "better-auth/next-js";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { invalidateUserTierCache, getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
+import sql from "@/app/api/utils/sql";
 
 const handlers = toNextJsHandler(auth);
 
@@ -26,8 +28,45 @@ async function safeAuthHandler(
     // ignore URL parsing failure
   }
 
+  let bodyEmail = "";
+  if (method === "POST" && authPath.includes("/sign-in")) {
+    try {
+      const cloned = await req.clone().json().catch(() => null);
+      if (cloned?.email) bodyEmail = String(cloned.email).trim().toLowerCase();
+    } catch {
+      // ignore body inspect failure
+    }
+  }
+
   try {
+    if (method === "POST" && authPath.includes("/sign-in") && bodyEmail) {
+      try {
+        invalidateUserTierCache({ email: bodyEmail });
+        const snap = await getUserTierSnapshot(sql, { email: bodyEmail });
+        if (snap.isBanned) {
+          return createSuspendedResponse();
+        }
+      } catch {
+        // Proceed cleanly to standard auth handler on lookup failure
+      }
+    }
+
     const res = await fn(req);
+    if (res.ok && method === "POST") {
+      if (bodyEmail) {
+        invalidateUserTierCache({ email: bodyEmail });
+      } else if (authPath.includes("/sign-out")) {
+        // Clear any stale cached permission state on sign-out
+        try {
+          const s = await auth();
+          if (s?.user?.id || s?.user?.email) {
+            invalidateUserTierCache({ id: s.user.id, email: s.user.email });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (res.status >= 500) {
       let bodyText = "";
       try {

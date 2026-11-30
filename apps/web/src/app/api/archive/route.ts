@@ -7,6 +7,11 @@ import {
 } from "@/lib/settlement";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
+
+const ARCHIVE_DATE_CACHE_TTL = 30 * 60 * 1000; // 30 min cache for settled historical dates
+const ARCHIVE_PARTIAL_TTL = 10 * 60 * 1000;
+const archiveDateCache = new Map<string, { matches: any[]; totalForDate: number; complete: boolean; ts: number }>();
 
 function hydrateArchiveRow(r: any) {
   const raw = r?.raw_data && typeof r.raw_data === "object" ? r.raw_data : {};
@@ -58,30 +63,34 @@ export async function GET(request: Request) {
       return Response.json({ error: "UNAUTHORIZED", message: "Please sign in" }, { status: 401 });
     }
 
-    // Load user tier
-    const [userRecord] = await sql`
-      SELECT user_role, subscription_status, subscription_expires_at
-      FROM auth_users
-      WHERE id = ${session.user.id}
-      LIMIT 1
-    `;
-
-    const role = userRecord?.user_role || "free";
-    const subStatus = userRecord?.subscription_status || "free";
-    const subValid =
-      !userRecord?.subscription_expires_at ||
-      new Date(userRecord.subscription_expires_at) > new Date();
-
-    const isAdmin = role === "admin";
-    const isPremium = isAdmin || role === "premium" || (subStatus === "premium" && subValid);
-    const isSilver = isPremium || role === "silver" || (subStatus === "silver" && subValid);
-
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const { isAdmin, isPremium, isSilver } = tierSnap;
     const hasAccess = isAdmin || isPremium || isSilver;
 
     if (!hasAccess) {
       return Response.json(
         { error: "FORBIDDEN", message: "Past Results archive is available to Silver, Premium, and Admin users only." },
         { status: 403 }
+      );
+    }
+
+    const cachedArchive = archiveDateCache.get(dateParam);
+    const ttl = cachedArchive?.complete ? ARCHIVE_DATE_CACHE_TTL : ARCHIVE_PARTIAL_TTL;
+    if (cachedArchive && Date.now() - cachedArchive.ts < ttl) {
+      return Response.json(
+        {
+          matches: cachedArchive.matches,
+          count: cachedArchive.matches.length,
+          totalForDate: cachedArchive.totalForDate,
+          access: { isAdmin, isPremium, isSilver },
+        },
+        { headers: { "Cache-Control": "private, max-age=600" } }
       );
     }
 
@@ -143,12 +152,28 @@ export async function GET(request: Request) {
 
     void warmTelegramAlertConfig().catch(() => {});
 
-    return Response.json({
-      matches: matchesWithResults,
-      count: matchesWithResults.length,
-      totalForDate: rows.length,
-      access: { isAdmin, isPremium, isSilver }
-    });
+    if (rows.length > 0 && dateParam < todayLagos) {
+      if (archiveDateCache.size >= 45) {
+        const firstKey = archiveDateCache.keys().next().value;
+        if (firstKey) archiveDateCache.delete(firstKey);
+      }
+      archiveDateCache.set(dateParam, {
+        matches: matchesWithResults,
+        totalForDate: rows.length,
+        complete: matchesWithResults.length === rows.length,
+        ts: Date.now(),
+      });
+    }
+
+    return Response.json(
+      {
+        matches: matchesWithResults,
+        count: matchesWithResults.length,
+        totalForDate: rows.length,
+        access: { isAdmin, isPremium, isSilver }
+      },
+      { headers: { "Cache-Control": "private, max-age=600" } }
+    );
   } catch (error: any) {
     console.error("GET /api/archive error:", error);
     const outage = isDatabaseOutageError(error);

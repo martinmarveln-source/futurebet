@@ -3,36 +3,13 @@ import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 const leagueTableCache = new Map();
-async function hasCompareAccessByUserId(userId) {
-  if (!userId) return false;
 
-  const rows = await sql`
-    SELECT user_role, subscription_status, subscription_expires_at
-    FROM auth_users
-    WHERE id = ${userId}
-    LIMIT 1
-  `;
-
-  const user = rows?.[0];
-  if (!user) return false;
-
-  const role = String(user.user_role || "").toLowerCase();
-  const subscription = String(user.subscription_status || "").toLowerCase();
-  const expiresAt = user.subscription_expires_at
-    ? new Date(user.subscription_expires_at)
-    : null;
-
-  if (role === "admin") return true;
-
-  if (subscription === "silver" || subscription === "premium") {
-    if (!expiresAt || expiresAt > new Date()) {
-      return true;
-    }
-  }
-
-  return false;
+async function getCompareAccessSnapshot(userId, email) {
+  if (!userId) return null;
+  return getUserTierSnapshot(sql, { id: String(userId), email });
 }
 
 export async function GET(req) {
@@ -51,7 +28,7 @@ export async function GET(req) {
     const normCountry = normalize(country);
     const normLeague = normalize(league);
 
-    const LEAGUE_CACHE_TTL = 3 * 60 * 1000;
+    const LEAGUE_CACHE_TTL = 30 * 60 * 1000; // 30-min server cache to cut DB reads
     const cacheKey = `${normCountry}|${normLeague}`;
     const cachedEntry = leagueTableCache.get(cacheKey);
     if (cachedEntry?.table) {
@@ -60,7 +37,11 @@ export async function GET(req) {
 
     if (isCompareRequest) {
       const session = await auth();
-      const hasAccess = await hasCompareAccessByUserId(session?.user?.id);
+      const snap = await getCompareAccessSnapshot(session?.user?.id, session?.user?.email);
+      if (snap?.isBanned) {
+        return createSuspendedResponse();
+      }
+      const hasAccess = Boolean(snap?.compareAccess);
 
       if (!session?.user?.id || !hasAccess) {
         return Response.json(
@@ -75,7 +56,17 @@ export async function GET(req) {
     }
 
     if (cachedEntry && Date.now() - cachedEntry.ts < LEAGUE_CACHE_TTL) {
-      return Response.json({ success: true, table: cachedEntry.table }, { status: 200 });
+      return Response.json(
+        { success: true, table: cachedEntry.table },
+        {
+          status: 200,
+          headers: {
+            "Cache-Control": isCompareRequest
+              ? "private, max-age=300"
+              : "public, s-maxage=900, stale-while-revalidate=1800",
+          },
+        },
+      );
     }
 
     const parseMarketRow = (r) => {
@@ -124,7 +115,17 @@ export async function GET(req) {
     leagueTableCache.set(cacheKey, { table: sorted, ts: Date.now() });
     void warmTelegramAlertConfig().catch(() => {});
 
-    return Response.json({ success: true, table: sorted }, { status: 200 });
+    return Response.json(
+      { success: true, table: sorted },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": isCompareRequest
+            ? "private, max-age=300"
+            : "public, s-maxage=900, stale-while-revalidate=1800",
+        },
+      },
+    );
   } catch (error) {
     console.error("League table error:", error);
     const outage = isDatabaseOutageError(error);

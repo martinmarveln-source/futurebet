@@ -2,15 +2,14 @@ import { NextResponse } from "next/server";
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import {
-  ensureTelegramPreferencesSchema,
   generateTelegramLinkToken,
   resolveBotUsername,
   resolveSharedBotToken,
   sendTelegramMessage,
 } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 async function getOrCreateUserPrefsRow(userId: string) {
-  await ensureTelegramPreferencesSchema();
   const rows = await sql`
     SELECT telegram_bot_token, telegram_chat_id, telegram_link_token, alert_enabled
     FROM user_preferences
@@ -59,6 +58,14 @@ export async function GET() {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+
     const prefs = await getOrCreateUserPrefsRow(session.user.id);
     const sharedToken = await resolveSharedBotToken();
     const botUsername = sharedToken ? await resolveBotUsername(sharedToken) : "";
@@ -86,6 +93,14 @@ export async function POST(request: Request) {
     const session = await auth();
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
     }
 
     const userId = session.user.id;

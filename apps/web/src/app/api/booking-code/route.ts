@@ -36,7 +36,7 @@ const BOT_BASE_URL =
     ? `https://t.me/ConvertBetBot?start=${process.env.CONVERT_BET_BOT_REF}`
     : "https://t.me/ConvertBetBot");
 
-export const BOOKMAKERS = {
+const BOOKMAKERS = {
   SPORTYBET: {
     id: "SPORTYBET",
     slug: "sportybet",
@@ -113,55 +113,6 @@ type BookmakerKey = keyof typeof BOOKMAKERS;
 
 // In-memory cache for fast lookup
 const codeCache = new Map<string, any>();
-
-async function ensureBookingTables() {
-  if (!process.env.DATABASE_URL) return;
-  try {
-    await sql`
-      CREATE TABLE IF NOT EXISTS futurebet_booking_codes (
-        code TEXT PRIMARY KEY,
-        slip_id TEXT,
-        bookmaker TEXT,
-        total_odds NUMERIC,
-        match_count INT,
-        is_verified_native BOOLEAN DEFAULT false,
-        native_codes JSONB DEFAULT '{}'::jsonb,
-        payload JSONB,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-      );
-    `;
-  } catch (err) {
-    console.warn("Create futurebet_booking_codes warning:", err);
-  }
-
-  const migrations = [
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS slip_id TEXT;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS bookmaker TEXT;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS total_odds NUMERIC;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS match_count INT;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS is_verified_native BOOLEAN DEFAULT false;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS native_codes JSONB DEFAULT '{}'::jsonb;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS payload JSONB;`,
-    () => sql`ALTER TABLE futurebet_booking_codes ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();`,
-  ];
-  for (const runMigration of migrations) {
-    try {
-      await runMigration();
-    } catch (err) {
-      console.warn("futurebet_booking_codes migration warning:", err);
-    }
-  }
-
-  try {
-    await sql`
-      ALTER TABLE curated_multi_bet_history 
-      ADD COLUMN IF NOT EXISTS booking_codes JSONB DEFAULT '{}'::jsonb;
-    `;
-  } catch (err) {
-    console.warn("curated_multi_bet_history ensure warning:", err);
-  }
-}
 
 /**
  * Split a match name "Team A - Team B" or "Team A vs Team B" into home and away
@@ -411,7 +362,6 @@ async function tryMintRealBookingCode(
 
 export async function POST(req: Request) {
   try {
-    await ensureBookingTables();
     const body = (await req.json()) as BookingRequest;
     const { matches = [], stake, slipId, action, nativeCode } = body;
     const bookmakerKey = (String(body.bookmaker || "SPORTYBET").toUpperCase()) as BookmakerKey;

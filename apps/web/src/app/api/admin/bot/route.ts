@@ -11,43 +11,24 @@ import {
   extractSuggestedFixturesFromReply,
   sanitizeBotReplyText,
 } from "@/lib/adminBotContext";
+import { getUserTierSnapshot } from "@/lib/userTierCache";
 
 async function requireAdmin() {
   const session = await auth();
   if (!session?.user?.id) {
     return { ok: false as const, status: 401, error: "Unauthorized" };
   }
-  const [userRecord] = await sql`
-    SELECT user_role FROM auth_users WHERE id = ${session.user.id} LIMIT 1
-  `;
-  const role = String(userRecord?.user_role || "free").toLowerCase();
-  if (role !== "admin") {
+  const tierSnap = await getUserTierSnapshot(sql, {
+    id: session.user.id,
+    email: session.user.email,
+  });
+  if (tierSnap.isBanned) {
+    return { ok: false as const, status: 403, error: "ACCOUNT_SUSPENDED" };
+  }
+  if (!tierSnap.isAdmin) {
     return { ok: false as const, status: 403, error: "Admin access required" };
   }
   return { ok: true as const, adminUserId: String(session.user.id) };
-}
-
-async function ensureBotTables() {
-  await sql`
-    CREATE TABLE IF NOT EXISTS admin_bot_conversations (
-      id BIGSERIAL PRIMARY KEY,
-      admin_user_id TEXT NOT NULL,
-      title TEXT NOT NULL DEFAULT 'New Analysis Chat',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `;
-  await sql`
-    CREATE TABLE IF NOT EXISTS admin_bot_messages (
-      id BIGSERIAL PRIMARY KEY,
-      conversation_id BIGINT NOT NULL REFERENCES admin_bot_conversations(id) ON DELETE CASCADE,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      model_used TEXT,
-      metadata JSONB DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `;
 }
 
 export async function GET(req: Request) {
@@ -57,7 +38,6 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: authRes.error }, { status: authRes.status });
     }
 
-    await ensureBotTables();
     const { searchParams } = new URL(req.url);
     const conversationIdParam = searchParams.get("conversationId");
 
@@ -113,7 +93,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: authRes.error }, { status: authRes.status });
     }
 
-    await ensureBotTables();
     const body = await req.json();
     const userMessage = String(body?.message || "").trim();
     const currentBetslip: any[] = Array.isArray(body?.betslip) ? body.betslip : [];
@@ -290,7 +269,6 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: authRes.error }, { status: authRes.status });
     }
 
-    await ensureBotTables();
     const { searchParams } = new URL(req.url);
     const conversationId = Number(searchParams.get("conversationId") || 0);
     if (!conversationId) {

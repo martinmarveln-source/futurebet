@@ -1,5 +1,6 @@
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 const SILVER_DAILY_LIMIT = 20;
 
@@ -20,36 +21,13 @@ export async function GET(req: Request) {
 
     const userId = session.user.id;
 
-    // Ensure table exists
-    await sql`
-      CREATE TABLE IF NOT EXISTS ai_insight_logs (
-        id SERIAL PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        match_id TEXT NOT NULL,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-      )
-    `;
-
-    // Load tier
-    const [userRecord] = await sql`
-      SELECT user_role, subscription_status, subscription_expires_at
-      FROM auth_users
-      WHERE id = ${userId}
-      LIMIT 1
-    `;
-
-    const role = userRecord?.user_role || "free";
-    const subStatus = userRecord?.subscription_status || "free";
-    const subValid =
-      !userRecord?.subscription_expires_at ||
-      new Date(userRecord.subscription_expires_at) > new Date();
-
-    const isAdmin = role === "admin";
-    const isPremium =
-      isAdmin || role === "premium" || (subStatus === "premium" && subValid);
-    const isSilver =
-      isPremium || role === "silver" || (subStatus === "silver" && subValid);
-
+    const snap = await getUserTierSnapshot(sql, { id: userId, email: session.user.email });
+    if (snap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isAdmin = snap.isAdmin;
+    const isPremium = snap.isPremium;
+    const isSilver = snap.isSilver;
     const isUnlimited = isAdmin || isPremium;
 
     // Today usage
@@ -97,36 +75,13 @@ export async function POST(req: Request) {
 
     const userId = session.user.id;
 
-    // Ensure table exists
-    await sql`
-      CREATE TABLE IF NOT EXISTS ai_insight_logs (
-        id SERIAL PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        match_id TEXT NOT NULL,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-      )
-    `;
-
-    // Load tier
-    const [userRecord] = await sql`
-      SELECT user_role, subscription_status, subscription_expires_at
-      FROM auth_users
-      WHERE id = ${userId}
-      LIMIT 1
-    `;
-
-    const role = userRecord?.user_role || "free";
-    const subStatus = userRecord?.subscription_status || "free";
-    const subValid =
-      !userRecord?.subscription_expires_at ||
-      new Date(userRecord.subscription_expires_at) > new Date();
-
-    const isAdmin = role === "admin";
-    const isPremium =
-      isAdmin || role === "premium" || (subStatus === "premium" && subValid);
-    const isSilver =
-      isPremium || role === "silver" || (subStatus === "silver" && subValid);
-
+    const snap = await getUserTierSnapshot(sql, { id: userId, email: session.user.email });
+    if (snap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isAdmin = snap.isAdmin;
+    const isPremium = snap.isPremium;
+    const isSilver = snap.isSilver;
     const isUnlimited = isAdmin || isPremium;
 
     if (!isSilver) {

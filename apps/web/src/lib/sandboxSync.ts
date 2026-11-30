@@ -61,26 +61,6 @@ export function evaluateSandboxPick(
   return { isWin: null, ftResult: "D" };
 }
 
-export async function ensureSandboxArchiveTable(sql: any) {
-  await sql`
-    CREATE TABLE IF NOT EXISTS sandbox_archive (
-      id BIGSERIAL PRIMARY KEY,
-      match_date TIMESTAMPTZ,
-      home_team TEXT NOT NULL DEFAULT 'Unknown',
-      away_team TEXT NOT NULL DEFAULT 'Unknown',
-      league TEXT DEFAULT 'Unknown',
-      model_chance NUMERIC,
-      model_rating NUMERIC,
-      algorithm_pick TEXT NOT NULL,
-      ft_result TEXT,
-      is_win BOOLEAN,
-      raw_data JSONB,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(match_date, home_team, away_team, algorithm_pick)
-    )
-  `;
-}
-
 /**
  * Sync finalized match outcomes directly from PostgreSQL `matches_cache` into `sandbox_archive`.
  * Uses `NOT EXISTS` to transfer only newly settled matches, eliminating external Google Sheet calls.
@@ -89,8 +69,6 @@ export async function syncSandboxFromDatabase(
   sql: any,
   { limit = 1500 }: { limit?: number } = {}
 ): Promise<{ inserted: number; skipped: number; scanned: number }> {
-  await ensureSandboxArchiveTable(sql);
-
   const settledRows = await sql`
     SELECT
       m.id,
@@ -108,7 +86,12 @@ export async function syncSandboxFromDatabase(
         NULLIF(NULLIF(TRIM(m.raw_data->>'ftScore'), ''), '#N/A'),
         NULLIF(NULLIF(TRIM(m.raw_data->>'ft_score'), ''), '#N/A')
       ) AS effective_ft,
-      m.raw_data
+      m.raw_data->>'chance' AS raw_chance,
+      m.raw_data->>'rating' AS raw_rating,
+      m.raw_data->>'predictionValidation' AS raw_prediction_validation,
+      m.raw_data->>'pick' AS raw_pick,
+      m.raw_data->>'tips' AS raw_tips,
+      m.raw_data->>'date' AS raw_date
     FROM matches_cache m
     WHERE (
       (m.ft_score IS NOT NULL AND TRIM(m.ft_score) != '' AND TRIM(m.ft_score) != '#N/A')
@@ -134,11 +117,15 @@ export async function syncSandboxFromDatabase(
     const chunk = settledRows.slice(i, i + chunkSize);
     await Promise.all(
       chunk.map(async (row: any) => {
-        const raw = row.raw_data && typeof row.raw_data === "object" ? row.raw_data : {};
-        const chance = Number(row.chance ?? raw.chance);
-        const rating = Number(row.rating ?? raw.rating);
+        const chance = Number(row.chance ?? row.raw_chance);
+        const rating = Number(row.rating ?? row.raw_rating);
         const market = normalizeSandboxMarket(
-          row.prediction_validation || row.guide || row.tips || raw.predictionValidation || raw.pick || raw.tips
+          row.prediction_validation ||
+            row.guide ||
+            row.tips ||
+            row.raw_prediction_validation ||
+            row.raw_pick ||
+            row.raw_tips
         );
         const { isWin, ftResult } = evaluateSandboxPick(market, row.effective_ft);
 
@@ -152,7 +139,7 @@ export async function syncSandboxFromDatabase(
           return;
         }
 
-        const dateISO = toSafeDateISO(row.match_date_str || raw.date);
+        const dateISO = toSafeDateISO(row.match_date_str || row.raw_date);
         const matchDateTs = dateISO ? `${dateISO}T12:00:00.000Z` : null;
 
         try {
@@ -182,7 +169,7 @@ export async function syncSandboxFromDatabase(
                 source: "matches_cache",
                 ftScore: row.effective_ft,
                 match_date: dateISO,
-                guide: row.guide || raw.pick || "",
+                guide: row.guide || row.raw_pick || "",
               })}
             )
             ON CONFLICT (match_date, home_team, away_team, algorithm_pick)

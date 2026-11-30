@@ -2,6 +2,8 @@ import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { computeDerivedPickFromStats } from "@/utils/vipAlgorithm";
 import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 export const dynamic = "force-dynamic";
 
 /* =========================
@@ -506,13 +508,24 @@ export async function GET(req: Request) {
       });
 
       await Promise.all(promises);
+      await recordCronHeartbeat(sql, "generate-vip-picks", `count=${picks.length}`);
 
       return Response.json({ success: true, count: picks.length });
     }
 
     return Response.json({ error: "Unauthorized" }, { status: 401 });
-  } catch (err) {
+  } catch (err: any) {
     console.error("Cron VIP Generator Error:", err);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(err)
+        ? "VIP Generator Cron DB Reconnecting"
+        : "VIP Generator Cron Failed",
+      message: err?.message || String(err || "Unknown error"),
+      path: "/api/cron/generate-vip-picks",
+      statusCode: 500,
+      details: err?.stack,
+    });
     return Response.json(
       { error: "Internal server error", message: err?.message || String(err) },
       { status: 500 }

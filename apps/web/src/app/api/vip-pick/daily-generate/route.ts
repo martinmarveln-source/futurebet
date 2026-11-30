@@ -1,5 +1,6 @@
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export const dynamic = "force-dynamic";
 
@@ -18,18 +19,15 @@ export async function GET(req: Request) {
         return Response.json({ error: "Unauthorized" }, { status: 401 });
       }
       
-      const users = await sql`SELECT user_role, subscription_status, subscription_expires_at FROM auth_users WHERE email = ${session.user.email}`;
-      const u = users[0];
-      const role = u?.user_role || "free";
-      const sub = u?.subscription_status || "free";
-      const valid = !u?.subscription_expires_at || new Date(u.subscription_expires_at) > new Date();
-      const isPremiumOrAdmin =
-        role === "admin" ||
-        role === "pro" ||
-        role === "premium" ||
-        (valid && (sub === "premium" || sub === "pro"));
+      const tierSnap = await getUserTierSnapshot(sql, {
+        id: session.user.id,
+        email: session.user.email,
+      });
 
-      if (!isPremiumOrAdmin) {
+      if (tierSnap.isBanned) {
+        return createSuspendedResponse();
+      }
+      if (!tierSnap.isPremium) {
         return Response.json({ error: "Forbidden: Requires premium access" }, { status: 403 });
       }
     }
@@ -83,7 +81,7 @@ export async function GET(req: Request) {
       picks: finalPicks
     }, {
       headers: {
-        "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+        "Cache-Control": "private, no-store",
       },
     });
 

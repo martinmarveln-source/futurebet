@@ -6,6 +6,7 @@
 		"build": "next build",
 		"start": "next start",
 		"typecheck": "tsc --noEmit",
+		"test:unit": "node --import ./tests/ts_alias_loader.mjs --test tests/*.test.mts",
 		"sync-sandbox": "tsx sync-sandbox.ts"
 	},
 	"dependencies": {

@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
 import { auth } from "@/auth";
-import { hasPremiumAccess } from "@/utils/premium";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -13,8 +13,8 @@ const parsePct = (v: any): number => {
   return n <= 1.0 ? n * 100 : n;
 };
 
-const INSIGHTS_BASE_TTL = 5 * 60 * 1000;
-const INSIGHTS_RESP_TTL = 3 * 60 * 1000;
+const INSIGHTS_BASE_TTL = 30 * 60 * 1000;
+const INSIGHTS_RESP_TTL = 15 * 60 * 1000;
 const MAX_RESP_CACHE_ENTRIES = 40;
 
 let baseDataCache: {
@@ -113,8 +113,17 @@ export async function GET(request: Request) {
   try {
     const sessionResponse = await auth();
     const user = sessionResponse?.user;
-    if (!hasPremiumAccess(user)) {
-      return NextResponse.json({ success: false, error: "premium_required" }, { status: 403 });
+    const snap = user
+      ? await getUserTierSnapshot(sql, { id: user.id, email: user.email })
+      : null;
+    if (snap?.isBanned) {
+      return createSuspendedResponse();
+    }
+    if (!snap?.isPremium) {
+      return NextResponse.json(
+        { success: false, error: "premium_required" },
+        { status: 403, headers: { "Cache-Control": "private, no-store" } }
+      );
     }
 
     const { searchParams } = new URL(request.url);
@@ -132,7 +141,9 @@ export async function GET(request: Request) {
     const now = Date.now();
     const cachedResp = insightsRespCache.get(respKey);
     if (cachedResp && now - cachedResp.ts < INSIGHTS_RESP_TTL) {
-      return NextResponse.json(cachedResp.payload);
+      return NextResponse.json(cachedResp.payload, {
+        headers: { "Cache-Control": "private, max-age=300" },
+      });
     }
 
     // 1 & 2. Cached base team & odds snapshots (reduces repeated full-table Neon reads on filter changes)
@@ -490,7 +501,9 @@ export async function GET(request: Request) {
 
     void warmTelegramAlertConfig().catch(() => {});
 
-    return NextResponse.json(resultPayload);
+    return NextResponse.json(resultPayload, {
+      headers: { "Cache-Control": "private, max-age=300" },
+    });
   } catch (error: any) {
     console.error("Insights error:", error);
     const outage = isDatabaseOutageError(error);

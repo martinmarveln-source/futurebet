@@ -1,9 +1,14 @@
 import { NextResponse } from "next/server";
+import { createHash } from "node:crypto";
 import sql from "../../utils/sql";
 import { deriveDoubleChance, deriveOverUnder } from "../../utils/oddsMath";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 const SHEET_ID = "1vMva92Yesm1YiJeC8_1mBqb2KtTv31ByaCuJK2B9qeY";
 const CSV_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=Odds2`;
+
+let lastCsvHash = "";
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -14,13 +19,6 @@ export async function GET(request: Request) {
   }
 
   try {
-    await sql`
-      CREATE TABLE IF NOT EXISTS live_odds_cache (
-        id BIGSERIAL PRIMARY KEY,
-        raw_data JSONB NOT NULL,
-        synced_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-      )
-    `;
 
     const response = await fetch(CSV_URL, { cache: "no-store" });
     if (!response.ok) {
@@ -28,10 +26,16 @@ export async function GET(request: Request) {
     }
 
     const csvText = await response.text();
+    const csvHash = createHash("sha256").update(csvText).digest("hex");
+    if (csvHash === lastCsvHash) {
+      await recordCronHeartbeat(sql, "sync-live-odds", "unchanged=true");
+      return NextResponse.json({ success: true, unchanged: true });
+    }
     const rows = csvText.split("\n");
     
     if (rows.length < 2) {
       await sql`TRUNCATE TABLE live_odds_cache`;
+      await recordCronHeartbeat(sql, "sync-live-odds", "count=0");
       return NextResponse.json({ success: true, count: 0 });
     }
 
@@ -78,10 +82,22 @@ export async function GET(request: Request) {
       INSERT INTO live_odds_cache (raw_data, synced_at)
       VALUES (${JSON.stringify(archiveData)}, NOW())
     `;
+    lastCsvHash = csvHash;
+    await recordCronHeartbeat(sql, "sync-live-odds", `count=${archiveData.length}`);
 
     return NextResponse.json({ success: true, count: archiveData.length });
   } catch (error: any) {
     console.error("Live odds sync error:", error);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(error)
+        ? "Sync Live Odds Cron DB Reconnecting"
+        : "Sync Live Odds Cron Failed",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/cron/sync-live-odds",
+      statusCode: 500,
+      details: error?.stack,
+    });
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }

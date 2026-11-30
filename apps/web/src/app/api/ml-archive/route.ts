@@ -4,11 +4,15 @@ import { auth } from "@/auth";
 import { syncSandboxFromDatabase } from "@/lib/sandboxSync";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-const ML_ARCHIVE_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const ML_ARCHIVE_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+const ML_ARCHIVE_SYNC_INTERVAL = 60 * 60 * 1000; // Incremental sync at most once per hour on user requests
+let lastIncrementalSyncTs = 0;
+
 let mlArchiveCache: { data: any[] | null; timestamp: number; inflight: Promise<any[]> | null } = {
   data: null,
   timestamp: 0,
@@ -25,12 +29,14 @@ async function getCachedMlArchive() {
   }
 
   const promise = (async () => {
-    // Incrementally fold any newly settled matches from `matches_cache` into `sandbox_archive`
-    // purely within Postgres (zero external Google Sheets network calls)
-    try {
-      await syncSandboxFromDatabase(sql, { limit: 600 });
-    } catch (syncErr) {
-      console.warn("Incremental DB sandbox sync skipped:", (syncErr as any)?.message);
+    // Incrementally fold newly settled matches at most hourly (bulk backfill runs in /api/cron/sync-sandbox)
+    if (now - lastIncrementalSyncTs >= ML_ARCHIVE_SYNC_INTERVAL) {
+      lastIncrementalSyncTs = now;
+      try {
+        await syncSandboxFromDatabase(sql, { limit: 150 });
+      } catch (syncErr) {
+        console.warn("Incremental DB sandbox sync skipped:", (syncErr as any)?.message);
+      }
     }
 
     const rows = await sql`
@@ -42,6 +48,7 @@ async function getCachedMlArchive() {
       FROM sandbox_archive
       WHERE ft_result IN ('W', 'L')
       ORDER BY match_date DESC
+      LIMIT 2500
     `;
     if (rows.length > 0) {
       mlArchiveCache.data = rows;
@@ -64,40 +71,25 @@ export async function GET(request: Request) {
   try {
     const sessionData = await auth();
     const email = sessionData?.user?.email;
+    const userId = sessionData?.user?.id;
 
-    if (email) {
-      const users = await sql`
-        SELECT user_role, subscription_status, subscription_expires_at
-        FROM auth_users
-        WHERE email = ${email}
-        LIMIT 1
-      `;
-      const user = users[0];
-      const role = user?.user_role || "free";
-      const sub = user?.subscription_status || "free";
-      const expiresAt = user?.subscription_expires_at
-        ? new Date(user.subscription_expires_at)
-        : null;
-      const subValid = !expiresAt || expiresAt > new Date();
+    if (email || userId) {
+      const snap = await getUserTierSnapshot(sql, { id: userId, email });
+      if (snap.isBanned) {
+        return createSuspendedResponse();
+      }
+      const allowed = snap.isAdmin || snap.isSilver;
 
-      const isAdmin = role === "admin";
-      const isPremium =
-        isAdmin ||
-        role === "premium" ||
-        role === "pro" ||
-        role === "silver" ||
-        (subValid && (sub === "premium" || sub === "pro" || sub === "silver"));
-
-      if (!isAdmin && !isPremium) {
+      if (!allowed) {
         return NextResponse.json(
           { error: "Premium or Silver access required", code: "PREMIUM_REQUIRED" },
-          { status: 200 }
+          { status: 200, headers: { "Cache-Control": "private, no-store" } }
         );
       }
     } else {
       return NextResponse.json(
         { error: "Premium access required", code: "PREMIUM_REQUIRED" },
-        { status: 200 }
+        { status: 200, headers: { "Cache-Control": "private, no-store" } }
       );
     }
 
@@ -123,7 +115,7 @@ export async function GET(request: Request) {
 
     return NextResponse.json(data, {
       headers: {
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "private, max-age=1800, stale-while-revalidate=3600",
       },
     });
   } catch (err: any) {

@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 // Convert Google Sheets / Excel serial date number to "YYYY-MM-DD"
 // Serial 0 = 1899-12-30 in Google Sheets (Lotus 1-2-3 epoch)
@@ -19,36 +21,6 @@ export async function GET(request: Request) {
   }
 
   try {
-    // 1. Ensure table exists with all columns
-    await sql`
-      CREATE TABLE IF NOT EXISTS league_table_cache (
-        id BIGSERIAL PRIMARY KEY,
-        country TEXT NOT NULL,
-        league TEXT NOT NULL,
-        team TEXT NOT NULL,
-        sn TEXT,
-        gp TEXT,
-        win TEXT,
-        draw TEXT,
-        lost TEXT,
-        gs TEXT,
-        gc TEXT,
-        gd TEXT,
-        pts TEXT,
-        ppg TEXT,
-        win_rate TEXT,
-        market_stats JSONB DEFAULT '{}'::jsonb,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        UNIQUE(country, league, team)
-      )
-    `;
-
-    // Try to add columns if they don't exist (backward compatibility)
-    for (const colDef of [
-      `ALTER TABLE league_table_cache ADD COLUMN market_stats JSONB DEFAULT '{}'::jsonb`,
-    ]) {
-      try { await sql.unsafe(colDef); } catch (_) { /* already exists */ }
-    }
 
     // 2. Fetch from Google Sheets
     const SHEET_ID = "1efYsSPNw6LJOmguPfJmzvq92o30ooAY2UgH_dbdYjq8";
@@ -196,6 +168,12 @@ export async function GET(request: Request) {
       );
     }
 
+    await recordCronHeartbeat(
+      sql,
+      "sync-league-table",
+      `inserted=${inserted}, errors=${errors}`
+    );
+
     return NextResponse.json({
       success: true,
       inserted,
@@ -205,6 +183,16 @@ export async function GET(request: Request) {
 
   } catch (error: any) {
     console.error("Cron sync error:", error);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(error)
+        ? "Sync League Table Cron DB Reconnecting"
+        : "Sync League Table Cron Failed",
+      message: error?.message || String(error || "Unknown error"),
+      path: "/api/cron/sync-league-table",
+      statusCode: 500,
+      details: error?.stack,
+    });
     return NextResponse.json(
       { success: false, error: error.message },
       { status: 500 }

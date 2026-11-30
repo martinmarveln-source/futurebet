@@ -3,6 +3,8 @@ import sql from "../../utils/sql";
 import Papa from "papaparse";
 import { deriveDoubleChance, deriveOverUnder } from "../../utils/oddsMath";
 import { bumpMatchesCacheVersion, parseFtScore, parseQuotedCSV, syncMissedScoresFromSheet, toSafeDateISO } from "@/lib/settlement";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 const SHEET_ID = "1vMva92Yesm1YiJeC8_1mBqb2KtTv31ByaCuJK2B9qeY";
 const SHEET_NAME = "Picks";
@@ -78,37 +80,6 @@ export async function GET(request: Request) {
   }
 
   try {
-    // Ensure table exists
-    await sql`
-      CREATE TABLE IF NOT EXISTS matches_cache (
-        id BIGSERIAL PRIMARY KEY,
-        match_date DATE,
-        match_time TEXT,
-        country TEXT,
-        league TEXT,
-        home_team TEXT,
-        away_team TEXT,
-        match_label TEXT,
-        guide TEXT,
-        tips TEXT,
-        chance NUMERIC,
-        rating NUMERIC,
-        prediction_validation TEXT,
-        home_win NUMERIC,
-        draw_prob NUMERIC,
-        away_win NUMERIC,
-        gg NUMERIC,
-        ng NUMERIC,
-        ov25 NUMERIC,
-        un25 NUMERIC,
-        ft_score TEXT,
-        flag TEXT,
-        raw_data JSONB,
-        synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        UNIQUE(match_date, home_team, away_team)
-      )
-    `;
-
     const res = await fetch(CSV_URL, { cache: "no-store" });
     if (!res.ok) throw new Error(`Failed to fetch CSV: ${res.status}`);
 
@@ -244,6 +215,13 @@ export async function GET(request: Request) {
 
     bumpMatchesCacheVersion();
 
+    // Ensure future matches never hold premature ft_score values
+    await sql`
+      UPDATE matches_cache
+      SET ft_score = NULL
+      WHERE match_date > CURRENT_DATE AND ft_score IS NOT NULL
+    `.catch(() => {});
+
     // Chained sync from missed_Results (using shared settlement helper updating both ft_score & raw_data JSONB)
     let missedUpdated = 0;
     try {
@@ -251,7 +229,20 @@ export async function GET(request: Request) {
       missedUpdated = missedRes.scoresUpdated || 0;
     } catch (missedErr: any) {
       console.warn("Chained missed_Results sync warning:", missedErr?.message);
+      void reportIssueToTelegram({
+        source: "cron",
+        title: "Chained Missing-Scores Sync Warning",
+        message: missedErr?.message || String(missedErr || "Warning"),
+        path: "/api/cron/sync-matches",
+        statusCode: 500,
+      });
     }
+
+    await recordCronHeartbeat(
+      sql,
+      "sync-matches",
+      `inserted=${inserted}, skipped=${skipped}, missedUpdated=${missedUpdated}`
+    );
 
     return NextResponse.json({
       success: true,
@@ -262,6 +253,16 @@ export async function GET(request: Request) {
     });
   } catch (error: any) {
     console.error("Sync error:", error);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(error)
+        ? "Sync Matches Cron DB Reconnecting"
+        : "Sync Matches Cron Failed",
+      message: error?.message || String(error || "Unknown cron error"),
+      path: "/api/cron/sync-matches",
+      statusCode: 500,
+      details: error?.stack,
+    });
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }

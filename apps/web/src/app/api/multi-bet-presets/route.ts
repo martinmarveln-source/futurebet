@@ -3,6 +3,8 @@ import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { GET as getMatches } from "../matches/route";
 import { analyzeMatchOutliers } from "@/utils/outlierEngine";
+import { isDatabaseOutageError } from "@/lib/errorAlert";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 import {
   addScoreRecord,
   createScoreLookupIndex,
@@ -61,53 +63,17 @@ export interface PresetSlip {
 /* ------------------------------------------------------------------ */
 /*  Database Table Guarantee                                          */
 /* ------------------------------------------------------------------ */
-async function ensureHistoryTable() {
-  try {
-    await sql`
-      CREATE TABLE IF NOT EXISTS curated_multi_bet_history (
-        id TEXT PRIMARY KEY,
-        preset_tier TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        title TEXT NOT NULL,
-        target_odds TEXT NOT NULL,
-        combined_odds NUMERIC NOT NULL,
-        confidence INTEGER NOT NULL,
-        stake NUMERIC DEFAULT 1000,
-        potential_win NUMERIC,
-        status TEXT DEFAULT 'pending',
-        matches JSONB NOT NULL,
-        created_date DATE DEFAULT CURRENT_DATE,
-        settled_date DATE,
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-      );
-    `;
+let historySeedChecked = false;
+let historyResponseCache: { data: any; ts: number } | null = null;
+const HISTORY_RESPONSE_CACHE_TTL = 5 * 60 * 1000;
+const AUTO_SETTLE_COOLDOWN_MS = 5 * 60 * 1000;
+let lastHistoryAutoSettleTs = 0;
 
-    // Ensure booking_codes and admin_trimmed columns exist
-    await sql`
-      ALTER TABLE curated_multi_bet_history 
-      ADD COLUMN IF NOT EXISTS booking_codes JSONB DEFAULT '{}'::jsonb;
-    `;
-    await sql`
-      ALTER TABLE curated_multi_bet_history 
-      ADD COLUMN IF NOT EXISTS admin_trimmed BOOLEAN DEFAULT FALSE;
-    `;
+const presetUserRoleCache = new Map<string, { role: string; ts: number }>();
 
-    // Purge any corrupted legacy test rows where matches were scheduled in 2027
-    await sql`
-      DELETE FROM curated_multi_bet_history
-      WHERE matches::text LIKE '%2027-%';
-    `;
-
-    // Ensure future matches in matches_cache never hold premature ft_score values
-    await sql`
-      UPDATE matches_cache
-      SET ft_score = NULL
-      WHERE match_date > CURRENT_DATE AND ft_score IS NOT NULL;
-    `;
-  } catch (err) {
-    console.warn("Failed to ensure curated_multi_bet_history table:", err);
-  }
+function invalidatePresetAndHistoryCaches() {
+  livePresetsCache.clear();
+  historyResponseCache = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -116,7 +82,7 @@ async function ensureHistoryTable() {
 const excludedMatchesCache = new Map<string, Set<string>>();
 const adminTrimmedCache = new Map<string, { matches: PresetLeg[]; combinedOdds: number; confidence: number }>();
 
-const LIVE_PRESET_CACHE_TTL = 2 * 60 * 1000;
+const LIVE_PRESET_CACHE_TTL = 10 * 60 * 1000; // 10 minutes cache to curb DB egress
 interface LivePresetBundle {
   slips: PresetSlip[];
   todayISO: string;
@@ -130,22 +96,6 @@ interface LivePresetBundle {
 const livePresetsCache = new Map<string, LivePresetBundle>();
 const livePresetsInflight = new Map<string, Promise<LivePresetBundle | { errorStatus: number; error: string }>>();
 let lastBgAutoSettleTs = 0;
-
-async function ensureExcludedTable() {
-  if (!process.env.DATABASE_URL) return;
-  try {
-    await sql`
-      CREATE TABLE IF NOT EXISTS curated_excluded_matches (
-        slip_id TEXT NOT NULL,
-        match_name TEXT NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        PRIMARY KEY (slip_id, match_name)
-      );
-    `;
-  } catch (err) {
-    console.warn("Failed to ensure curated_excluded_matches table:", err);
-  }
-}
 
 function normalizeExcludedKey(name: string): string {
   return String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -162,7 +112,7 @@ async function addExcludedForSlip(slipId: string, matches: string[]) {
 
   if (process.env.DATABASE_URL) {
     try {
-      await ensureExcludedTable();
+      // Ensure schemas handled via /api/db/migrate
       for (const m of matches) {
         const clean = String(m || "").trim();
         if (!clean) continue;
@@ -187,7 +137,7 @@ async function getExcludedMapForSlips(slipIds: string[]): Promise<Map<string, Se
 
   if (process.env.DATABASE_URL && slipIds.length > 0) {
     try {
-      await ensureExcludedTable();
+      // Ensure schemas handled via /api/db/migrate
       const rows = await sql`
         SELECT slip_id, match_name FROM curated_excluded_matches
         WHERE slip_id = ANY(${slipIds});
@@ -1732,7 +1682,7 @@ async function persistCuratedSlips(
   weekRange: { mondayISO: string; sundayISO: string }
 ) {
   try {
-    await ensureHistoryTable();
+    // Schema managed via /api/db/migrate
     for (const slip of slips) {
       if (!slip.matches || slip.matches.length === 0) continue;
       const slipRecordId = `${slip.id}_${scope}_${slip.id === "longshot_1000x" ? weekRange.mondayISO : dateISO}`;
@@ -1802,7 +1752,7 @@ async function persistCuratedSlips(
 
 async function autoSettlePendingSlips() {
   try {
-    await ensureHistoryTable();
+    // Schema managed via /api/db/migrate
     const slipsToCheck = await sql`
       SELECT * FROM curated_multi_bet_history
       WHERE status = 'pending' 
@@ -1827,13 +1777,14 @@ async function autoSettlePendingSlips() {
         ) as score
       FROM matches_cache
       WHERE match_date <= (NOW() AT TIME ZONE 'Africa/Lagos')::date
+        AND match_date >= ((NOW() AT TIME ZONE 'Africa/Lagos')::date - INTERVAL '45 days')
         AND (
           (ft_score IS NOT NULL AND TRIM(ft_score) != '')
           OR (raw_data->>'ftScore' IS NOT NULL AND TRIM(raw_data->>'ftScore') != '')
           OR (raw_data->>'ft_score' IS NOT NULL AND TRIM(raw_data->>'ft_score') != '')
         )
       ORDER BY match_date DESC NULLS LAST
-      LIMIT 3000
+      LIMIT 1500
     `;
 
     // 2. Fetch settled matches from user_performance_tracking
@@ -1846,7 +1797,7 @@ async function autoSettlePendingSlips() {
           AND TRIM(actual_result) != '' 
           AND actual_result NOT LIKE 'TICKET:%'
         ORDER BY id DESC
-        LIMIT 1000
+        LIMIT 300
       `;
     } catch {}
 
@@ -2038,9 +1989,13 @@ async function autoSettlePendingSlips() {
 }
 
 async function seedRealisticHistoryIfSparse() {
+  if (historySeedChecked) return;
   try {
     const [countRow] = await sql`SELECT count(*)::int as total FROM curated_multi_bet_history`;
-    if (countRow?.total && countRow.total >= 4) return;
+    if (countRow?.total && countRow.total >= 4) {
+      historySeedChecked = true;
+      return;
+    }
 
     const sampleSlips = [
       {
@@ -2297,22 +2252,20 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const scope = (searchParams.get("scope") || "today").toLowerCase(); // "today" | "weekend" | "weekly"
 
-    // 1. Resolve User Tier
+    // 1. Resolve User Tier (via centralized cache, immediately invalidated on upgrades/downgrades)
     let userTier: "free" | "silver" | "premium" | "admin" = "free";
     try {
       const session = await auth();
       const userId = session?.user?.id;
       const userEmail = session?.user?.email;
       if (userId || userEmail) {
-        const [u] = await sql`
-          SELECT user_role FROM auth_users 
-          WHERE (id = ${userId} OR email = ${userEmail}) 
-          LIMIT 1
-        `;
-        const role = String(u?.user_role || "free").toLowerCase();
-        if (role === "admin") userTier = "admin";
-        else if (role === "pro" || role === "premium" || role === "vip") userTier = "premium";
-        else if (role === "silver") userTier = "silver";
+        const snap = await getUserTierSnapshot(sql, { id: userId, email: userEmail });
+        if (snap.isBanned) {
+          return createSuspendedResponse();
+        }
+        if (snap.isAdmin) userTier = "admin";
+        else if (snap.isPremium || snap.isPro) userTier = "premium";
+        else if (snap.isSilver) userTier = "silver";
       }
     } catch (authErr) {
       console.warn("Could not resolve user session in multi-bet-presets:", authErr);
@@ -2324,11 +2277,40 @@ export async function GET(req: Request) {
 
     // Check if client is requesting tracked history & outcomes
     if (searchParams.get("history") === "true") {
-      await ensureHistoryTable();
+      if (!canAccessTracking) {
+        // Strict gating early-exit before querying history/settlement tables
+        return NextResponse.json(
+          {
+            success: true,
+            locked: true,
+            userTier,
+            reason: "Curated multi-bet outcomes, leg-by-leg FT verification, and settlement audits are exclusively available to Pro and Admin members.",
+            summary: null,
+            history: [],
+          },
+          { headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
+
+      const now = Date.now();
+      if (historyResponseCache && now - historyResponseCache.ts < HISTORY_RESPONSE_CACHE_TTL) {
+        return NextResponse.json(
+          {
+            ...historyResponseCache.data,
+            userTier,
+          },
+          { headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
+
+      // Schema managed via /api/db/migrate
       await seedRealisticHistoryIfSparse();
 
-      // Always auto-settle pending slips against database scores & live sheets
-      await autoSettlePendingSlips();
+      // Throttle auto-settlement on history views to avoid running 1500+ row match scans per click
+      if (now - lastHistoryAutoSettleTs >= AUTO_SETTLE_COOLDOWN_MS) {
+        lastHistoryAutoSettleTs = now;
+        await autoSettlePendingSlips();
+      }
 
       const historyRows = await sql`
         SELECT * FROM curated_multi_bet_history
@@ -2383,7 +2365,7 @@ export async function GET(req: Request) {
         });
       }
 
-      return NextResponse.json({
+      const responsePayload = {
         success: true,
         locked: false,
         userTier,
@@ -2423,6 +2405,10 @@ export async function GET(req: Request) {
             matches: parsedMatches,
           };
         }),
+      };
+      historyResponseCache = { data: responsePayload, ts: Date.now() };
+      return NextResponse.json(responsePayload, {
+        headers: { "Cache-Control": "private, no-store" },
       });
     }
 
@@ -2941,18 +2927,21 @@ export async function GET(req: Request) {
       };
     });
 
-    return NextResponse.json({
-      success: true,
-      scope,
-      todayDate: todayISO,
-      weekRange: { mondayISO, sundayISO },
-      generatedAt: bundle.generatedAt,
-      userTier,
-      slips: enhancedSlips,
-      // Issue 1: Surfaces clearly when today's match pool is thin – never use tomorrow's fixtures
-      insufficientTodayMatches: bundle.insufficientTodayMatches,
-      availableTodayCount: bundle.availableTodayCount,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        scope,
+        todayDate: todayISO,
+        weekRange: { mondayISO, sundayISO },
+        generatedAt: bundle.generatedAt,
+        userTier,
+        slips: enhancedSlips,
+        // Issue 1: Surfaces clearly when today's match pool is thin – never use tomorrow's fixtures
+        insufficientTodayMatches: bundle.insufficientTodayMatches,
+        availableTodayCount: bundle.availableTodayCount,
+      },
+      { headers: { "Cache-Control": "private, no-store" } }
+    );
   } catch (error: any) {
     console.error("Multi-Bet Presets GET error:", error);
     return NextResponse.json({ error: error.message || "Failed to generate preset multi-bets" }, { status: 500 });
@@ -2969,9 +2958,15 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Authentication required" }, { status: 401 });
     }
 
-    const [u] = await sql`SELECT user_role FROM auth_users WHERE id = ${session.user.id} LIMIT 1`;
-    const role = String(u?.user_role || "free").toLowerCase();
-    const isProOrAdmin = role === "admin" || role === "premium" || role === "pro";
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+    const role = tierSnap.role;
+    const isProOrAdmin = tierSnap.isPremium;
 
     if (!isProOrAdmin) {
       return NextResponse.json(
@@ -2984,10 +2979,10 @@ export async function POST(req: Request) {
     const { action, slipId, stake, matches: payloadMatches, combinedOdds, title, excludedMatches, matchName, matchNames, legIndex, ftScore, forceStatus } = body;
 
     if (action === "resettled_all_pending") {
-      if (role !== "admin") {
+      if (!tierSnap.isAdmin) {
         return NextResponse.json({ error: "Admin access required to re-settle slips." }, { status: 403 });
       }
-      livePresetsCache.clear();
+      invalidatePresetAndHistoryCaches();
       await autoSettlePendingSlips();
       return NextResponse.json({
         success: true,
@@ -3014,7 +3009,7 @@ export async function POST(req: Request) {
         normalizedScore = `${parsed.hg}-${parsed.ag}`;
       }
 
-      await ensureHistoryTable();
+      // Schema managed via /api/db/migrate
       const [slipRow] = await sql`SELECT * FROM curated_multi_bet_history WHERE id = ${sid} LIMIT 1`;
       if (!slipRow) {
         return NextResponse.json({ error: "Slip not found." }, { status: 404 });
@@ -3106,10 +3101,10 @@ export async function POST(req: Request) {
       const sid = String(slipId);
       await addExcludedForSlip(sid, excludedMatches.map(String));
       adminTrimmedCache.delete(sid);
-      livePresetsCache.clear();
+      invalidatePresetAndHistoryCaches();
       if (process.env.DATABASE_URL) {
         try {
-          await ensureHistoryTable();
+          // Schema managed via /api/db/migrate
           await sql`UPDATE curated_multi_bet_history SET admin_trimmed = FALSE WHERE id = ${sid}`;
         } catch (err) {
           console.warn("Failed to reset admin_trimmed on regenerate:", err);
@@ -3138,7 +3133,7 @@ export async function POST(req: Request) {
       await addExcludedForSlip(sid, namesToRemove);
       const removeKeys = new Set(namesToRemove.map(normalizeExcludedKey));
 
-      await ensureHistoryTable();
+      // Schema managed via /api/db/migrate
       const [slipRow] = await sql`SELECT * FROM curated_multi_bet_history WHERE id = ${sid} LIMIT 1`;
 
       let currentLegs: PresetLeg[] = [];
@@ -3190,7 +3185,7 @@ export async function POST(req: Request) {
           : null;
 
       adminTrimmedCache.set(sid, { matches: remaining, combinedOdds: newOdds, confidence: newConf });
-      livePresetsCache.clear();
+      invalidatePresetAndHistoryCaches();
 
       if (slipRow) {
         await sql`
@@ -3225,14 +3220,14 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "slipId is required." }, { status: 400 });
       }
       adminTrimmedCache.delete(sid);
-      livePresetsCache.clear();
-      await ensureHistoryTable();
+      invalidatePresetAndHistoryCaches();
+      // Schema managed via /api/db/migrate
       await sql`DELETE FROM curated_multi_bet_history WHERE id = ${sid}`;
       return NextResponse.json({ success: true, message: "Slip deleted." });
     }
 
     if (action === "track_personal") {
-      await ensureHistoryTable();
+      // Schema managed via /api/db/migrate
 
       // Retrieve slip legs either from DB or direct payload
       let legs: PresetLeg[] = [];

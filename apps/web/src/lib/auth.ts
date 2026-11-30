@@ -276,7 +276,8 @@ export const auth = betterAuth({
   session: {
     modelName: 'auth_sessions',
     cookieCache: {
-      enabled: false,
+      enabled: true,
+      maxAge: 5 * 60,
     },
   },
   account: {

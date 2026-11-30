@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import sql from "@/app/api/utils/sql";
 import { resolveTelegramAlertConfig, sendTelegramMessage } from "@/lib/telegram";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { checkStaleCronHeartbeats, recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -111,10 +112,12 @@ export async function GET(request: Request) {
             (match_date::timestamp + match_time::time + interval '3 hours')
     `;
     const missingScoresCount = Number(missingScoresResult?.count || 0);
+    const heartbeatStatus = await checkStaleCronHeartbeats(sql);
+    const hasOverdueCriticalCron = heartbeatStatus.criticalOverdue.length > 0;
 
     // 5. Build the report
     const dbOk = (todayMatchCount > 0 && syncedTodayCount > 0);
-    const overallOk = dbOk && allRoutesOk;
+    const overallOk = dbOk && allRoutesOk && !hasOverdueCriticalCron;
     const statusIcon = overallOk ? "🟢 OK" : "🔴 ERROR";
     
     let routeReport = "";
@@ -140,17 +143,65 @@ ${todayMatchCount === 0 ? "🚨 *CRITICAL:* No matches loaded for today! Please 
 ${syncedTodayCount === 0 ? "🚨 *CRITICAL:* The Match Sync cron has not run today!" : ""}
     `.trim();
 
+    const heartbeatLines: string[] = [];
+    if (heartbeatStatus.available) {
+      if (heartbeatStatus.overdue.length > 0) {
+        for (const item of heartbeatStatus.overdue) {
+          heartbeatLines.push(
+            `- ${item.critical ? "🚨" : "⚠️"} *${item.label}* (${item.jobName}): overdue (${item.ageHours}h since last ok; max ${item.maxAgeHours}h)`
+          );
+        }
+      }
+      if (heartbeatStatus.awaitingFirstRun.length > 0) {
+        heartbeatLines.push(
+          `- ⏳ Pending first heartbeat: ${heartbeatStatus.awaitingFirstRun.map((j) => j.jobName).join(", ")}`
+        );
+      }
+      if (heartbeatStatus.overdue.length === 0 && heartbeatStatus.awaitingFirstRun.length === 0) {
+        heartbeatLines.push(`- ✅ All ${heartbeatStatus.healthy.length} monitored crons ran within window.`);
+      }
+    } else {
+      heartbeatLines.push("- ℹ️ Heartbeat table not migrated yet (run POST /api/db/migrate).");
+    }
+
+    const fullReport = `${report}\n\n*⏱️ Cron Heartbeats*\n${heartbeatLines.join("\n")}`;
+
+    if (heartbeatStatus.criticalOverdue.length > 0) {
+      void reportIssueToTelegram(
+        {
+          source: "cron",
+          severity: "critical",
+          title: "Critical Cron Heartbeat Overdue",
+          message: heartbeatStatus.criticalOverdue
+            .map((c) => `${c.jobName}: ${c.ageHours}h ago (limit ${c.maxAgeHours}h)`)
+            .join("; "),
+          path: "/api/cron/system-health-check",
+          statusCode: 500,
+        },
+        fallbackAlertCfg?.botToken && fallbackAlertCfg?.chatId
+          ? { getConfig: async () => fallbackAlertCfg! }
+          : undefined
+      );
+    }
+
     // 6. Send to Telegram
-    const result = await sendTelegramMessage(telegram_bot_token, telegram_chat_id, report, "Markdown");
+    const result = await sendTelegramMessage(telegram_bot_token, telegram_chat_id, fullReport, "Markdown");
 
     if (!result.ok) {
       throw new Error(result.description || "Failed to send Telegram message");
     }
 
+    await recordCronHeartbeat(
+      sql,
+      "system-health-check",
+      `overallOk=${overallOk}, overdue=${heartbeatStatus.overdue.length}`
+    );
+
     return NextResponse.json({ 
       success: true, 
       overallOk,
       brokenRoutes,
+      overdueCrons: heartbeatStatus.overdue,
       message: "Health check report sent to Admin Telegram." 
     });
   } catch (error: any) {

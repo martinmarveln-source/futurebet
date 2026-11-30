@@ -2,15 +2,11 @@ import { NextResponse } from "next/server";
 import sql from "../../utils/sql";
 import { getOddsForPick } from "../../utils/oddsMath";
 import {
-  ensureTelegramPreferencesSchema,
   resolveSharedBotToken,
   sendTelegramMessage,
 } from "@/lib/telegram";
-
-// ── Auto-migrate alert columns if they don't exist ──────────────────────────
-async function ensureAlertColumns() {
-  await ensureTelegramPreferencesSchema();
-}
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
+import { recordCronHeartbeat } from "@/lib/cronHeartbeat";
 
 // ── Build a rich Telegram message for one match (matches screenshot style) ──
 function formatMatchAlert(match: any, index: number, total: number): string {
@@ -180,7 +176,6 @@ export async function GET(request: Request) {
   }
 
   try {
-    await ensureAlertColumns();
     const sharedBotToken = await resolveSharedBotToken();
 
     // Only Premium/Admin users have access to auto-alerts; allow either personal token or shared FutureBet Bot
@@ -216,13 +211,100 @@ export async function GET(request: Request) {
 
     const results = { sent: 0, skipped: 0, failed: 0, users_processed: 0 };
 
+    const eligibleUsers = [];
     for (const user of users) {
-      // Check if this user's send window is now
       if (!isInWindow(user.alert_send_time ?? "08:00")) {
         results.skipped++;
         continue;
       }
+      eligibleUsers.push(user);
+    }
 
+    if (eligibleUsers.length === 0) {
+      await recordCronHeartbeat(sql, "send-telegram-alerts", "eligible=0");
+      return NextResponse.json({
+        success: true,
+        ...results,
+        message: "No users scheduled in this alert window.",
+      });
+    }
+
+    // Fetch today's matches ONCE before iterating over users (prevents N+1 full-table JSONB reads)
+    const todayMatches = await sql`
+      SELECT
+        match_date,
+        match_time,
+        country,
+        league,
+        home_team,
+        away_team,
+        guide,
+        chance,
+        rating,
+        flag,
+        raw_data->>'pick' AS pick,
+        raw_data->>'cScore' AS c_score,
+        raw_data->>'modelCSPercent' AS model_cs_percent,
+        raw_data->>'hRecent' AS h_recent,
+        raw_data->>'aRecent' AS a_recent,
+        raw_data->>'hppg' AS hppg,
+        raw_data->>'appg' AS appg,
+        raw_data->>'hBtts' AS h_btts,
+        raw_data->>'aBtts' AS a_btts,
+        raw_data->>'hOv2' AS h_ov2,
+        raw_data->>'aOv2' AS a_ov2,
+        jsonb_strip_nulls(jsonb_build_object(
+          'homeOdds', raw_data->'homeOdds',
+          'home_odds', raw_data->'home_odds',
+          'hWin', raw_data->'hWin',
+          'awayOdds', raw_data->'awayOdds',
+          'away_odds', raw_data->'away_odds',
+          'aWin', raw_data->'aWin',
+          'drawOdds', raw_data->'drawOdds',
+          'draw_odds', raw_data->'draw_odds',
+          'hDraw', raw_data->'hDraw',
+          'dc1X', raw_data->'dc1X',
+          'dc12', raw_data->'dc12',
+          'dcX2', raw_data->'dcX2',
+          'o15Odds', raw_data->'o15Odds',
+          'o15_odds', raw_data->'o15_odds',
+          'u15Odds', raw_data->'u15Odds',
+          'u15_odds', raw_data->'u15_odds',
+          'o25Odds', raw_data->'o25Odds',
+          'o25_odds', raw_data->'o25_odds',
+          'ov25', raw_data->'ov25',
+          'u25Odds', raw_data->'u25Odds',
+          'u25_odds', raw_data->'u25_odds',
+          'un25', raw_data->'un25',
+          'o35Odds', raw_data->'o35Odds',
+          'o35_odds', raw_data->'o35_odds',
+          'u35Odds', raw_data->'u35Odds',
+          'u35_odds', raw_data->'u35_odds',
+          'o45Odds', raw_data->'o45Odds',
+          'o45_odds', raw_data->'o45_odds',
+          'u45Odds', raw_data->'u45Odds',
+          'u45_odds', raw_data->'u45_odds',
+          'bttsYesOdds', raw_data->'bttsYesOdds',
+          'btts_yes_odds', raw_data->'btts_yes_odds',
+          'bttsNoOdds', raw_data->'bttsNoOdds',
+          'btts_no_odds', raw_data->'btts_no_odds'
+        )) AS raw_data
+      FROM matches_cache
+      WHERE match_date = ${today}
+      ORDER BY chance DESC NULLS LAST
+    `;
+
+    if (todayMatches.length === 0) {
+      results.skipped += eligibleUsers.length;
+      await recordCronHeartbeat(sql, "send-telegram-alerts", "matches=0");
+      return NextResponse.json({
+        success: true,
+        ...results,
+        message: "No matches available for today.",
+      });
+    }
+
+    for (const user of eligibleUsers) {
       results.users_processed++;
 
       const minChance = Number(user.alert_min_chance ?? 60);
@@ -233,17 +315,7 @@ export async function GET(request: Request) {
       const pickType = user.alert_pick_type ?? "all";
       const maxMatches = Number(user.alert_max_matches ?? 10);
 
-      // Fetch today's matches
-      const matches = await sql`
-        SELECT * FROM matches_cache
-        WHERE match_date = ${today}
-        ORDER BY chance DESC NULLS LAST
-      `;
-
-      if (matches.length === 0) {
-        results.skipped++;
-        continue;
-      }
+      const matches = todayMatches;
 
       // Current time in WAT (UTC+1) — match times in DB are stored in WAT
       const nowUTC = new Date();
@@ -334,6 +406,12 @@ export async function GET(request: Request) {
       }
     }
 
+    await recordCronHeartbeat(
+      sql,
+      "send-telegram-alerts",
+      `sent=${results.sent}, failed=${results.failed}, skipped=${results.skipped}`
+    );
+
     return NextResponse.json({
       success: true,
       date: today,
@@ -341,6 +419,16 @@ export async function GET(request: Request) {
     });
   } catch (error: any) {
     console.error("Telegram alert cron error:", error);
+    void reportIssueToTelegram({
+      source: "cron",
+      title: isDatabaseOutageError(error)
+        ? "Telegram Alert Cron DB Reconnecting"
+        : "Telegram Alert Cron Failed",
+      message: error?.message || String(error || "Unknown cron error"),
+      path: "/api/cron/send-telegram-alerts",
+      statusCode: 500,
+      details: error?.stack,
+    });
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }

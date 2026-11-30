@@ -1,10 +1,7 @@
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
-import { ensureTelegramPreferencesSchema, invalidateSharedBotCache } from "@/lib/telegram";
-
-async function ensureSchema() {
-  await ensureTelegramPreferencesSchema();
-}
+import { invalidateSharedBotCache } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export async function GET(request: Request) {
   try {
@@ -13,7 +10,13 @@ export async function GET(request: Request) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    await ensureSchema();
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
 
     const userId = session.user.id;
 
@@ -59,7 +62,13 @@ export async function POST(request) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    await ensureSchema();
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
 
     const userId = session.user.id;
     const body = await request.json();

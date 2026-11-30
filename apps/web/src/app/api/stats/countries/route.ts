@@ -4,7 +4,7 @@ import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 
 export const dynamic = "force-dynamic";
 
-const COUNTRIES_CACHE_TTL = 5 * 60 * 1000;
+const COUNTRIES_CACHE_TTL = 30 * 60 * 1000;
 let countriesCache: { data: any[] | null; ts: number; inflight: Promise<any[]> | null } = {
   data: null,
   ts: 0,
@@ -19,8 +19,14 @@ function parseNum(val: any): number | null {
 }
 
 async function loadCountriesData() {
+  // Project only the 3 fields needed instead of transferring full market_stats JSONB for 1,400+ rows
   const rows = await sql`
-    SELECT country, league, market_stats
+    SELECT
+      country,
+      league,
+      market_stats->>'BTTS_ALL' AS btts_all,
+      COALESCE(market_stats->>'O2.5_ALL', market_stats->>'O25_ALL') AS o25_all,
+      COALESCE(market_stats->>'O1.5_ALL', market_stats->>'O15_ALL') AS o15_all
     FROM league_table_cache
     WHERE country IS NOT NULL 
       AND country != ''
@@ -47,22 +53,13 @@ async function loadCountriesData() {
     const stats = leagueMap.get(league)!;
     stats.teams += 1;
 
-    if (row.market_stats) {
-      let ms = row.market_stats;
-      if (typeof ms === "string") {
-        try { ms = JSON.parse(ms); } catch {}
-      }
+    const btts = parseNum(row.btts_all);
+    const o25 = parseNum(row.o25_all);
+    const o15 = parseNum(row.o15_all);
 
-      if (ms && typeof ms === "object") {
-        const btts = parseNum(ms.BTTS_ALL);
-        const o25 = parseNum(ms["O2.5_ALL"] ?? ms.O25_ALL);
-        const o15 = parseNum(ms["O1.5_ALL"] ?? ms.O15_ALL);
-
-        if (btts !== null) stats.btts.push(btts);
-        if (o25 !== null) stats.o25.push(o25);
-        if (o15 !== null) stats.o15.push(o15);
-      }
-    }
+    if (btts !== null) stats.btts.push(btts);
+    if (o25 !== null) stats.o25.push(o25);
+    if (o15 !== null) stats.o15.push(o15);
   }
 
   const data = [];
@@ -98,7 +95,7 @@ export async function GET(request: Request) {
     if (countriesCache.data && now - countriesCache.ts < COUNTRIES_CACHE_TTL) {
       return NextResponse.json(
         { success: true, data: countriesCache.data },
-        { headers: { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600" } }
+        { headers: { "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800" } }
       );
     }
 
@@ -117,7 +114,7 @@ export async function GET(request: Request) {
     const data = await countriesCache.inflight;
     return NextResponse.json(
       { success: true, data },
-      { headers: { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600" } }
+      { headers: { "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800" } }
     );
   } catch (error: any) {
     console.error("Countries stats error:", error);
@@ -132,6 +129,12 @@ export async function GET(request: Request) {
       statusCode: outage ? 503 : 500,
       details: error?.stack,
     });
+    if (countriesCache.data && countriesCache.data.length > 0) {
+      return NextResponse.json(
+        { success: true, data: countriesCache.data, stale: true },
+        { headers: { "Cache-Control": "public, s-maxage=120" } }
+      );
+    }
     return NextResponse.json(
       {
         success: false,

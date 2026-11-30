@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import sql from '../../utils/sql';
 import { auth } from '@/auth';
+import { getUserTierSnapshot, createSuspendedResponse } from '@/lib/userTierCache';
 
 export async function POST(request: Request) {
   try {
@@ -8,7 +9,15 @@ export async function POST(request: Request) {
     if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+
     const userId = session.user.id;
     const subscription = await request.json();
 
@@ -17,18 +26,6 @@ export async function POST(request: Request) {
     }
 
     const { endpoint, keys: { p256dh, auth: authKey } } = subscription;
-
-    await sql`
-      CREATE TABLE IF NOT EXISTS push_subscriptions (
-        id BIGSERIAL PRIMARY KEY,
-        user_id UUID NOT NULL,
-        endpoint TEXT NOT NULL,
-        p256dh TEXT NOT NULL,
-        auth TEXT NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(user_id, endpoint)
-      )
-    `;
 
     await sql`
       INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)

@@ -1,8 +1,20 @@
 import { NextResponse } from "next/server";
 import sql from "../utils/sql";
 
+const LIVE_ODDS_CACHE_TTL = 15 * 60 * 1000;
+let liveOddsCache: { data: any; ts: number } | null = null;
+
 export async function GET() {
   try {
+    const now = Date.now();
+    if (liveOddsCache && now - liveOddsCache.ts < LIVE_ODDS_CACHE_TTL) {
+      return NextResponse.json(liveOddsCache.data, {
+        headers: {
+          "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800",
+        },
+      });
+    }
+
     const rows = await sql`SELECT raw_data FROM live_odds_cache LIMIT 1`;
     
     if (rows.length === 0) {
@@ -10,15 +22,21 @@ export async function GET() {
     }
 
     const archiveData = rows[0].raw_data || [];
+    liveOddsCache = { data: archiveData, ts: Date.now() };
 
-    // Use proper cache-control for Vercel/Railway Edge caching
+    // Use proper cache-control for Railway/CDN caching
     return NextResponse.json(archiveData, {
       headers: {
-        "Cache-Control": "public, s-maxage=300, stale-while-revalidate=59",
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800",
       },
     });
   } catch (error) {
     console.error("Live odds fetch error:", error);
+    if (liveOddsCache?.data) {
+      return NextResponse.json(liveOddsCache.data, {
+        headers: { "Cache-Control": "public, s-maxage=120" },
+      });
+    }
     return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { argon2Verify } from "argon2-wasm-edge";
+import { invalidateUserTierCache, getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 /**
  * Verify a stored password hash against a plain-text password.
@@ -25,6 +26,15 @@ export async function PUT(request: Request) {
     if (!session?.user?.id) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
+    }
+
     const userId = session.user.id; // NEVER trust client-supplied userId
 
     // ── 2. Parse & basic sanitise ─────────────────────────────────────────────
@@ -137,6 +147,8 @@ export async function PUT(request: Request) {
         profile_picture = ${profilePicture}
       WHERE id = ${userId}
     `;
+
+    invalidateUserTierCache({ id: String(userId), email: session.user.email || "" });
 
     // ── 7. Return updated profile ─────────────────────────────────────────────
     const updatedUser = await sql`

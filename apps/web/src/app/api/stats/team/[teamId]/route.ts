@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import sql from "../../../utils/sql";
 import { auth } from "@/auth";
-import { hasPremiumAccess } from "@/utils/premium";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -85,20 +85,38 @@ function predictFixture(
 
 // ─── route ───────────────────────────────────────────────────────────────────
 
+const TEAM_RESPONSE_CACHE_TTL = 15 * 60 * 1000;
+const teamResponseCache = new Map<string, { payload: any; ts: number }>();
+
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ teamId: string }> }
 ) {
   try {
     const sessionResponse = await auth();
-    const isPremium = hasPremiumAccess(sessionResponse?.user);
+    const tierSnap = sessionResponse?.user
+      ? await getUserTierSnapshot(sql, {
+          id: sessionResponse.user.id,
+          email: sessionResponse.user.email,
+        })
+      : null;
+    if (tierSnap?.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isPremium = Boolean(tierSnap?.isPremium);
 
     const { teamId } = await params;
     const { searchParams } = new URL(request.url);
     const season = searchParams.get("season") || "2026/27";
     const league = searchParams.get("league") || "";
-
     const decodedTeamId = decodeURIComponent(teamId);
+    const teamCacheKey = `${isPremium ? "pro" : "free"}|${decodedTeamId.toLowerCase().trim()}|${league.toLowerCase().trim()}|${season}`;
+    const cachedTeamResp = teamResponseCache.get(teamCacheKey);
+    if (cachedTeamResp && Date.now() - cachedTeamResp.ts < TEAM_RESPONSE_CACHE_TTL) {
+      return NextResponse.json(cachedTeamResp.payload, {
+        headers: { "Cache-Control": "private, max-age=300" },
+      });
+    }
 
     // 1. Fetch this team's general stats from league_table_cache
     let generalStatsRows;
@@ -119,24 +137,26 @@ export async function GET(
 
     const teamLeague = generalStatsRows?.[0]?.league || league;
 
-    // 2. Fetch historical match data for form / betting stats
+    // 2. Fetch recent match data for form / betting stats (bounded to latest 60 fixtures)
     let matchesRows;
     if (teamLeague) {
       matchesRows = await sql`
-        SELECT * FROM matches_cache
+        SELECT home_team, away_team, raw_data FROM matches_cache
         WHERE (REPLACE(LOWER(home_team), ' ', '-') = REPLACE(LOWER(${decodedTeamId}), ' ', '-')
            OR  REPLACE(LOWER(away_team), ' ', '-') = REPLACE(LOWER(${decodedTeamId}), ' ', '-'))
           AND REPLACE(LOWER(league), ' ', '-') = REPLACE(LOWER(${teamLeague}), ' ', '-')
           AND raw_data IS NOT NULL
         ORDER BY match_date DESC
+        LIMIT 60
       `;
     } else {
       matchesRows = await sql`
-        SELECT * FROM matches_cache
+        SELECT home_team, away_team, raw_data FROM matches_cache
         WHERE (REPLACE(LOWER(home_team), ' ', '-') = REPLACE(LOWER(${decodedTeamId}), ' ', '-')
            OR  REPLACE(LOWER(away_team), ' ', '-') = REPLACE(LOWER(${decodedTeamId}), ' ', '-'))
           AND raw_data IS NOT NULL
         ORDER BY match_date DESC
+        LIMIT 60
       `;
     }
 
@@ -367,7 +387,16 @@ export async function GET(
 
     void warmTelegramAlertConfig().catch(() => {});
 
-    return NextResponse.json({ success: true, isPremium, ...responseData });
+    const finalPayload = { success: true, isPremium, ...responseData };
+    if (teamResponseCache.size >= 250) {
+      const firstKey = teamResponseCache.keys().next().value;
+      if (firstKey) teamResponseCache.delete(firstKey);
+    }
+    teamResponseCache.set(teamCacheKey, { payload: finalPayload, ts: Date.now() });
+
+    return NextResponse.json(finalPayload, {
+      headers: { "Cache-Control": "private, max-age=300" },
+    });
   } catch (error: any) {
     console.error("Team stats error:", error);
     const outage = isDatabaseOutageError(error);

@@ -2,6 +2,7 @@
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { analyzeMatchOutliers, boostChanceWithOutliers } from "@/utils/outlierEngine";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export const revalidate = 28800; // 8 hours
 export const dynamic = "force-dynamic";
@@ -96,7 +97,7 @@ function hasStaleCache() {
 
 function cacheHeaders() {
   return {
-    "Cache-Control": "public, s-maxage=28800, stale-while-revalidate=86400",
+    "Cache-Control": "private, no-store",
   };
 }
 
@@ -691,14 +692,15 @@ export async function GET(req: Request) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const users = await sql`SELECT user_role, subscription_status, subscription_expires_at FROM auth_users WHERE email = ${session.user.email}`;
-  const u = users[0];
-  const role = u?.user_role || "free";
-  const sub = u?.subscription_status || "free";
-  const valid = !u?.subscription_expires_at || new Date(u.subscription_expires_at) > new Date();
-  
+  const tierSnap = await getUserTierSnapshot(sql, {
+    id: session.user.id,
+    email: session.user.email,
+  });
+  if (tierSnap.isBanned) {
+    return createSuspendedResponse();
+  }
   // Both Premium and Admin are granted full premium access
-  const isPremiumOrAdmin = role === "admin" || role === "premium" || (sub === "premium" && valid);
+  const isPremiumOrAdmin = tierSnap.isPremium;
 
   const url = new URL(req.url);
   // Ensure only premium/admin users can ask for full premium data

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
+import { invalidateUserTierCache, getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export async function POST(request: Request) {
   try {
@@ -11,6 +12,14 @@ export async function POST(request: Request) {
         { success: false, error: "Authentication required" },
         { status: 401 }
       );
+    }
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
     }
 
     const body = await request.json();
@@ -144,6 +153,12 @@ export async function POST(request: Request) {
         AND has_upgraded = false 
         AND status = 'PENDING_REWARD'
     `;
+
+    // Immediately clear cached tier/permissions so upgraded user gets VIP access instantly
+    invalidateUserTierCache({
+      id: String(session.user.id),
+      email: tx.customer?.email || session.user.email || "",
+    });
 
     return NextResponse.json({
       success: true,

@@ -1,6 +1,7 @@
 import { auth } from "@/auth";
 import sql from "@/app/api/utils/sql";
 import { NextResponse } from "next/server";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
 export async function GET() {
   try {
@@ -8,6 +9,14 @@ export async function GET() {
 
     if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const tierSnap = await getUserTierSnapshot(sql, {
+      id: session.user.id,
+      email: session.user.email,
+    });
+    if (tierSnap.isBanned) {
+      return createSuspendedResponse();
     }
 
     const userId = session.user.id;

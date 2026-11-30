@@ -1,9 +1,12 @@
 import { NextResponse } from "next/server";
 import sql from "../../../utils/sql";
 import { auth } from "@/auth";
-import { hasPremiumAccess } from "@/utils/premium";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
+
+const LEAGUE_STATS_CACHE_TTL = 15 * 60 * 1000;
+const leagueStatsCache = new Map<string, { overview: any; last_updated: any; ts: number }>();
 
 export async function GET(
   request: Request,
@@ -11,16 +14,52 @@ export async function GET(
 ) {
   try {
     const sessionResponse = await auth();
-    const isPremium = hasPremiumAccess(sessionResponse?.user);
+    const tierSnap = sessionResponse?.user
+      ? await getUserTierSnapshot(sql, {
+          id: sessionResponse.user.id,
+          email: sessionResponse.user.email,
+        })
+      : null;
+    if (tierSnap?.isBanned) {
+      return createSuspendedResponse();
+    }
+    const isPremium = Boolean(tierSnap?.isPremium);
 
     const { leagueId } = await params;
     const { searchParams } = new URL(request.url);
     const season = searchParams.get('season') || '2026/27';
     const decodedLeagueId = decodeURIComponent(leagueId);
+    const cacheKey = `${decodedLeagueId.toLowerCase().trim()}|${season}`;
+    const cached = leagueStatsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < LEAGUE_STATS_CACHE_TTL) {
+      return NextResponse.json(
+        {
+          success: true,
+          isPremium,
+          league: decodedLeagueId,
+          season,
+          last_updated: cached.last_updated,
+          overview: cached.overview,
+        },
+        { headers: { "Cache-Control": "private, max-age=300" } }
+      );
+    }
 
-    // Fetch all teams in this league from league_table_cache
+    // Project only the 8 market_stats keys needed instead of transferring full JSONB
     const teamRows = await sql`
-      SELECT gp, gs, gc, market_stats, updated_at
+      SELECT
+        gp,
+        gs,
+        gc,
+        updated_at,
+        market_stats->>'BTTS_ALL' AS btts_all,
+        market_stats->>'O15_ALL' AS o15_all,
+        market_stats->>'O25_ALL' AS o25_all,
+        market_stats->>'O35_ALL' AS o35_all,
+        market_stats->>'CS_ALL' AS cs_all,
+        market_stats->>'FTS_ALL' AS fts_all,
+        market_stats->>'Home_Win' AS home_win,
+        market_stats->>'XG_ALL' AS xg_all
       FROM league_table_cache
       WHERE REPLACE(LOWER(league), ' ', '-') = REPLACE(LOWER(${decodedLeagueId}), ' ', '-')
         AND market_stats IS NOT NULL
@@ -68,25 +107,19 @@ export async function GET(
     const xgVals: number[]   = [];
 
     for (const row of teamRows) {
-      let ms = row.market_stats;
-      if (typeof ms === "string") {
-        try { ms = JSON.parse(ms); } catch (_) {}
-      }
-      if (!ms || typeof ms !== "object") continue;
-
       totalGp += parseInt(String(row.gp || "0"), 10) || 0;
       totalGs += parseInt(String(row.gs || "0"), 10) || 0;
       totalGc += parseInt(String(row.gc || "0"), 10) || 0;
 
       const push = (arr: number[], val: number | null) => { if (val !== null) arr.push(val); };
-      push(bttsVals, parsePct(ms.BTTS_ALL));
-      push(o15Vals,  parsePct(ms.O15_ALL));
-      push(o25Vals,  parsePct(ms.O25_ALL));
-      push(o35Vals,  parsePct(ms.O35_ALL));
-      push(csVals,   parsePct(ms.CS_ALL));
-      push(ftsVals,  parsePct(ms.FTS_ALL));
-      push(hwVals,   parsePct(ms.Home_Win));
-      push(xgVals,   parseNum(ms.XG_ALL));
+      push(bttsVals, parsePct(row.btts_all));
+      push(o15Vals,  parsePct(row.o15_all));
+      push(o25Vals,  parsePct(row.o25_all));
+      push(o35Vals,  parsePct(row.o35_all));
+      push(csVals,   parsePct(row.cs_all));
+      push(ftsVals,  parsePct(row.fts_all));
+      push(hwVals,   parsePct(row.home_win));
+      push(xgVals,   parseNum(row.xg_all));
     }
 
     const avg = (arr: number[]) =>
@@ -99,24 +132,40 @@ export async function GET(
 
     void warmTelegramAlertConfig().catch(() => {});
 
-    return NextResponse.json({
-      success: true,
-      isPremium,
-      league: decodedLeagueId,
-      season,
-      overview: {
-        matches_played:    matchesPlayed,
-        goals_per_game:    goalsPerGame.toFixed(2),
-        btts_percent:      avg(bttsVals).toFixed(1),
-        over_15_percent:   avg(o15Vals).toFixed(1),
-        over_25_percent:   avg(o25Vals).toFixed(1),
-        over_35_percent:   avg(o35Vals).toFixed(1),
-        clean_sheet_percent: avg(csVals).toFixed(1),
-        fts_percent:       avg(ftsVals).toFixed(1),
-        home_win_percent:  avg(hwVals).toFixed(1),
-        avg_xg:            avg(xgVals).toFixed(2),
-      }
+    const overview = {
+      matches_played: matchesPlayed,
+      goals_per_game: goalsPerGame.toFixed(2),
+      btts_percent: avg(bttsVals).toFixed(1),
+      over_15_percent: avg(o15Vals).toFixed(1),
+      over_25_percent: avg(o25Vals).toFixed(1),
+      over_35_percent: avg(o35Vals).toFixed(1),
+      clean_sheet_percent: avg(csVals).toFixed(1),
+      fts_percent: avg(ftsVals).toFixed(1),
+      home_win_percent: avg(hwVals).toFixed(1),
+      avg_xg: avg(xgVals).toFixed(2),
+    };
+
+    if (leagueStatsCache.size >= 150) {
+      const firstKey = leagueStatsCache.keys().next().value;
+      if (firstKey) leagueStatsCache.delete(firstKey);
+    }
+    leagueStatsCache.set(cacheKey, {
+      overview,
+      last_updated: teamRows[0]?.updated_at || null,
+      ts: Date.now(),
     });
+
+    return NextResponse.json(
+      {
+        success: true,
+        isPremium,
+        league: decodedLeagueId,
+        season,
+        last_updated: teamRows[0]?.updated_at || null,
+        overview,
+      },
+      { headers: { "Cache-Control": "private, max-age=300" } }
+    );
 
   } catch (error: any) {
     console.error("League stats error:", error);

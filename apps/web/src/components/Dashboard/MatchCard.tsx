@@ -256,8 +256,9 @@ export function useMlArchive() {
       }
       return data;
     },
-    staleTime: 0,
-    gcTime: 0,
+    staleTime: 1000 * 60 * 30,
+    gcTime: 1000 * 60 * 60,
+    refetchOnWindowFocus: false,
     retry: (failureCount, error: any) =>
       error?.code === "PREMIUM_REQUIRED" ? false : failureCount < 2,
   });
@@ -1710,7 +1711,7 @@ export default function MatchCard({
     },
     enabled: !user,
     refetchOnWindowFocus: false,
-    staleTime: 60_000,
+    staleTime: 1000 * 60 * 5,
   });
 
   const {
@@ -1727,7 +1728,7 @@ export default function MatchCard({
     },
     enabled: !!user,
     refetchOnWindowFocus: false,
-    staleTime: 60_000,
+    staleTime: 1000 * 60 * 5,
   });
 
   const comparisonUsage = user ? userComparisonUsage : guestUsage;
