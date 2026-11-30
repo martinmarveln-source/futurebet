@@ -282,27 +282,27 @@ function Formula({ children, darkMode = false }) {
 const ACCESS_ROWS = [
   [
     <span key="plan">Guest</span>,
-    "Explore limited parts of the app, view public/basic match data, and browse visible non-premium surfaces.",
-    "No Home tab, no Team Compare workspace, no Silver+ compare depth, no Premium Intelligence, no Auto Pick, no account-based betslip actions.",
+    "Explore limited parts of the app, browse Stats Hub, view public match data, and inspect Free+ surfaces.",
+    "No Home tab, no Team Compare workspace, no Silver+ compare depth, no Premium Intelligence, no Multi-Bet Jackpots/Ledger, no Auto Pick, no Sandbox.",
   ],
   [
     <span key="plan">Free / Standard</span>,
-    "Basic app usage, core exploration, basic match card view, and base comparison modal surfaces where allowed.",
-    "No Team Compare workspace, no Silver+ Recent/H2H depth, no AI Matchup Lab, no market-intelligence compare panels, no Premium Intelligence, no Auto Pick.",
+    "Core Exploration, Stats Hub browsing, basic match card view, and Overview/Stats inside the Comparison Modal.",
+    "No Team Compare workspace, no Silver+ Recent/H2H depth, no Silver+ 2x–3x Multi-Bets, no Premium Intelligence, no Auto Pick, no Sandbox.",
   ],
   [
     <span key="plan">Silver</span>,
-    "Home tab access, advanced filters, compare tools, Team Compare workspace, AI Matchup Lab, team profile cards, market intelligence, premium edge dashboard, league context, recommendation DNA, explainable AI notes, and deep comparison matrix.",
-    "No Premium Intelligence tab content, no AI Insight in match cards, no Auto Pick, no Premium-only intelligence sections.",
+    "Home tab, advanced filters & analytics, Team Compare workspace (Matchup Lab, Edge Dashboard, League Context, DNA, Matrix), Recent + H2H tabs, Predicted Score, Market Edge Hub, and 2x / 3x / Top 5–15 Statistical Multi-Bet Slips.",
+    "No 5x / 10x / Progressive Jackpot Accumulators, no Audited Settlement Ledger, no VIP Pick, no Performance Tracker, no Past Results Archive, no Sandbox, no Auto Pick, no AI Insight.",
   ],
   [
     <span key="plan">Premium</span>,
-    "Full Home tab, full compare access, Team Compare workspace, Premium Intelligence, AI Insight, Auto Pick, VIP features, advanced workflows, and all Silver features.",
-    "Premium is the main full subscriber level. Only Admin has full platform override powers.",
+    "Everything in Silver plus VIP Picks, 5x / 10x & 1,000x+–5,000x+ Multi-Bet Jackpots, Audited Settlement Ledger, Performance Tracker, Past Results Archive, Backtesting Sandbox, Auto Pick, Match AI Insight, and 1-Click Telegram Bot Alerts.",
+    "Only Admin tools (FutureBet Admin Bot, AI Slip Recommend & Risk Analysis drawer, and manual slip settlement/trimming) remain Admin-exclusive.",
   ],
   [
     <span key="plan">Admin</span>,
-    "Full access to all features including Premium-only tools, resets, gating bypass, and all internal capabilities.",
+    "Full Premium suite plus the gemini-3.5-flash-lite FutureBet Admin Bot (with live stats access & 1-click BetSlip add), gemini-4-hydrogen AI Recommend & Risk Analysis tools, and Multi-Bet ledger overrides.",
     "No normal user restrictions apply.",
   ],
 ];
@@ -310,11 +310,11 @@ const ACCESS_ROWS = [
 const COMPARISON_MODAL_ROWS = [
   [
     "Overview",
-    "Basic matchup summary, form snapshot, league position, and key structure.",
+    "League table rank below team names, form snapshot, Tale of the Tape bars, and structural summary.",
     "Free+",
   ],
   ["Stats", "Side-by-side statistical comparison between teams.", "Free+"],
-  ["Recent", "Last matches and recent momentum context.", "Silver+"],
+  ["Recent", "Last matches, goal tempo, and recent momentum context.", "Silver+"],
   [
     "H2H",
     "Recent meetings between both teams with pattern summaries.",
@@ -322,7 +322,7 @@ const COMPARISON_MODAL_ROWS = [
   ],
   [
     "Intelligence",
-    "Premium AI-style betting analysis and tactical reasoning.",
+    "Premium AI-style breakdown with Monte Carlo simulation, Outlier Edge tags, fair odds, and risk management.",
     "Premium+",
   ],
 ];
@@ -340,17 +340,29 @@ const COMPARE_ACCESS_ROWS = [
   ["Explainable AI matchup notes", "No", "Yes", "Yes", "Yes"],
   ["Deep Comparison Matrix", "No", "Yes", "Yes", "Yes"],
   ["AI Match Summary", "No", "Yes", "Yes", "Yes"],
-  ["Comparison Modal Overview", "Yes", "Yes", "Yes", "Yes"],
+  ["Comparison Modal Overview (with table rank)", "Yes", "Yes", "Yes", "Yes"],
   ["Comparison Modal Stats", "Yes", "Yes", "Yes", "Yes"],
   ["Comparison Modal Recent", "No", "Yes", "Yes", "Yes"],
   ["Comparison Modal H2H", "No", "Yes", "Yes", "Yes"],
   ["Comparison Modal Intelligence", "No", "No", "Yes", "Yes"],
 ];
 
+const MULTI_BET_STAKE_ROWS = [
+  ["Under 15x (e.g. 2x, 3x, 5x, 10x Slips)", "₦1,000", "Standard bankroll allocation for higher hit-rate short slips."],
+  ["15x – 99.99x", "₦500", "Mid-range multi-leg accumulators."],
+  ["100x – 999.99x", "₦300", "High-odds accumulators balancing variance and payout."],
+  ["1,000x – 4,999.99x (Weekend / 7-Day / 15-Day)", "₦200", "Progressive multi-day jackpot builders."],
+  ["5,000x+ (Ultra Marathon)", "₦100", "Micro-stake lottery sizing for extreme longshot returns."],
+];
+
 const HOME_AUTOPICK_ROWS = [
   ["Home / Dashboard tab", "No", "Yes", "Yes", "Yes"],
+  ["Multi-Bets (2x, 3x & Top 5–15 Quant)", "No", "Yes", "Yes", "Yes"],
+  ["Multi-Bets (5x, 10x, Jackpots & Ledger)", "No", "No", "Yes", "Yes"],
   ["Auto Pick", "No", "No", "Yes", "Yes"],
   ["AI Insight in Match Cards", "No", "No", "Yes", "Yes"],
+  ["Algorithmic Sandbox & Past Results", "No", "No", "Yes", "Yes"],
+  ["FutureBet Admin Bot & AI Slip Drawer", "No", "No", "No", "Yes"],
 ];
 
 export default function GuideTab({ darkMode = false }) {
@@ -404,17 +416,14 @@ export default function GuideTab({ darkMode = false }) {
           </Paragraph>
 
           <NoteBox darkMode={darkMode} tone="amber">
-            This manual reflects the current feature structure including:{" "}
-            <strong>Silver access to Home tab</strong>,{" "}
-            <strong>Silver+ access to Team Compare workspace</strong>,{" "}
-            <strong>
-              AI Matchup Lab, market intelligence, premium edge dashboard,
-              league context, recommendation DNA, explainable AI notes, and deep
-              comparison matrix inside Team Compare
-            </strong>
-            , <strong>Recent + H2H locked to Silver+</strong>,{" "}
-            <strong>Intelligence locked to Premium</strong>, and{" "}
-            <strong>Auto Pick locked to Premium/Admin only</strong>.
+            This manual reflects all current FutureBet systems and recent
+            upgrades: <strong>Statistical Outlier & Multi-Signal Consensus Engine</strong>{" "}
+            (7x7 Poisson xG, form scorelines, table ranks, H2H & trap detection),{" "}
+            <strong>Odds-Tiered Multi-Bet Staking</strong> (₦1,000 down to ₦100 for 5,000x+),{" "}
+            <strong>Automatic 48-Hour Postponed Settlement</strong> (1.00x void after 48h without official outcome),{" "}
+            <strong>DB-First Score Settlement</strong> across Match Cards, Past Results, Sandbox, and Multi-Bets,{" "}
+            <strong>gemini-4-hydrogen</strong> slip intelligence, and the Admin-exclusive{" "}
+            <strong>gemini-3.5-flash-lite FutureBet Bot</strong> with per-match BetSlip add buttons.
           </NoteBox>
         </div>
       </section>
@@ -565,9 +574,89 @@ export default function GuideTab({ darkMode = false }) {
               Performance Tracker
             </h3>
             <Paragraph darkMode={darkMode}>
-              Monitor tickets, status outcomes, stake, returns, ROI, wallet
-              balance, and market intelligence from tracked ticket history.
+              Monitor tickets, Won / Lost / Pending / Postponed outcomes, tiered
+              stakes, returns, ROI, wallet balance, and market intelligence.
             </Paragraph>
+            <div
+              className={cn(
+                "text-xs font-bold uppercase tracking-widest mt-4 p-3 rounded-xl",
+                darkMode ? "bg-white/5" : "bg-gray-50"
+              )}
+            >
+              <span className="text-blue-500">Access:</span> Premium, Admin
+            </div>
+          </Card>
+
+          <Card darkMode={darkMode}>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              Multi-Bets Hub
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Daily, weekend, and multi-day progressive accumulators (2x–10x,
+              Odds-Free Top 5–15 Picks, and 1,000x+–5,000x+ Jackpots) with
+              tiered Naira stakes and an audited settlement ledger.
+            </Paragraph>
+            <div
+              className={cn(
+                "text-xs font-bold uppercase tracking-widest mt-4 p-3 rounded-xl",
+                darkMode ? "bg-white/5" : "bg-gray-50"
+              )}
+            >
+              <span className="text-blue-500">Access:</span> Silver+ (2x–3x & Top 15) • Premium+ (Full & Ledger)
+            </div>
+          </Card>
+
+          <Card darkMode={darkMode}>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              Algorithmic Sandbox & Past Results
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Backtest Chance, Rating, and Market filters directly against
+              database-hydrated outcomes in Sandbox, or inspect settled scores
+              in Past Results (/archive).
+            </Paragraph>
+            <div
+              className={cn(
+                "text-xs font-bold uppercase tracking-widest mt-4 p-3 rounded-xl",
+                darkMode ? "bg-white/5" : "bg-gray-50"
+              )}
+            >
+              <span className="text-blue-500">Access:</span> Premium, Admin
+            </div>
+          </Card>
+
+          <Card darkMode={darkMode}>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              Stats Hub & Admin Intelligence Bot
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Global Statistics Portal (/stats) for countries, leagues, and
+              teams, plus the Admin-only FutureBet Bot (gemini-3.5-flash-lite)
+              with live stats search and per-match BetSlip add buttons.
+            </Paragraph>
+            <div
+              className={cn(
+                "text-xs font-bold uppercase tracking-widest mt-4 p-3 rounded-xl",
+                darkMode ? "bg-white/5" : "bg-gray-50"
+              )}
+            >
+              <span className="text-blue-500">Access:</span> Public (Stats Hub) • Admin (Intelligence Bot)
+            </div>
           </Card>
         </div>
       </section>
@@ -790,10 +879,25 @@ export default function GuideTab({ darkMode = false }) {
                   classification such as Strong, Good, or Risky.
                 </span>,
                 <span key="10">
+                  <strong className="text-blue-500">Outlier Edge & Trap Guards</strong> —
+                  automatically boosts matchups with multi-factor statistical
+                  outliers (table disparity, PPG dominance, recent scoring
+                  surges, clean-sheet locks) while flagging high-tempo Under
+                  traps and coinflip favorites.
+                </span>,
+                <span key="11">
+                  <strong className="text-blue-500">Official DB Settlement & 48h Postponed Status</strong> —
+                  final scores hydrate directly from the Postgres missing-scores
+                  pipeline. Matches past kickoff show <strong>Won</strong>,{" "}
+                  <strong>Lost</strong>, or <strong>Locked</strong>, and
+                  automatically transition to <strong>Postponed</strong> if no
+                  official score is available 48 hours after scheduled kickoff.
+                </span>,
+                <span key="12">
                   <strong className="text-blue-500">Compare Stats</strong> —
                   opens team comparison analysis.
                 </span>,
-                <span key="11">
+                <span key="13">
                   <strong className="text-blue-500">Match Details</strong> —
                   hidden section revealing expanded goal probability ladders
                   (O/U 1.5, 2.5, 3.5), comprehensive Market Edge Hub, and deep
@@ -925,9 +1029,11 @@ export default function GuideTab({ darkMode = false }) {
               Purpose
             </h3>
             <Paragraph darkMode={darkMode}>
-              The Team Comparison Modal is the premium match-specific comparison
-              window opened from a match card. It allows users to compare the
-              two teams inside that specific fixture.
+              The Team Comparison Modal is the match-specific comparison window
+              opened from a match card. Below both team names, the modal
+              displays live <strong>League Table Positions</strong> ahead of
+              recent form for instant standing context alongside tale-of-the-tape
+              power bars and tab-based analytics.
             </Paragraph>
           </div>
 
@@ -1291,16 +1397,16 @@ export default function GuideTab({ darkMode = false }) {
             Purpose
           </h3>
           <Paragraph darkMode={darkMode}>
-            The Betslip is where users collect selected matches and define the
-            exact market and option to be used.
+            The Betslip is where users collect selected matches, review combined
+            odds, run system combinations or simulations, and track tickets.
           </Paragraph>
           <BulletList
             darkMode={darkMode}
             items={[
-              "Add a match from cards, Home tab, VIP, or shared ticket selections",
-              "Select a market and option",
-              "Review chosen odds",
-              "Save or track tickets",
+              "Add a match from cards, Home tab, Multi-Bets, VIP, Admin Bot suggestions, or shared tickets",
+              "Select a market and option or switch lines directly inside the slip",
+              "Use System Bets, AI Staking, and Monte Carlo Auditor tools before locking selections",
+              "Admin AI Drawer tools powered by gemini-4-hydrogen: AI Recommend Slip builds optimized picks with normalized markets, and AI Risk Analysis performs deep structural ticket auditing",
             ]}
           />
         </Card>
@@ -1387,7 +1493,16 @@ export default function GuideTab({ darkMode = false }) {
                 </span>,
                 <span key="4">
                   <strong className="text-gray-500">Void</strong> — selection
-                  removed from outcome result.
+                  excluded from combined odds calculation (treated as 1.00x).
+                </span>,
+                <span key="5">
+                  <strong className="text-slate-400">Postponed (48h Rule)</strong> —
+                  any selection missing an official FT score 48 hours after
+                  scheduled kickoff (WAT) is automatically marked{" "}
+                  <strong>POSTPONED</strong> and excluded at{" "}
+                  <strong>1.00x</strong> so valid remaining legs still settle
+                  accurately. Tracked <strong>CURATED-*</strong> tickets also
+                  carry the odds-tiered stake schedule automatically.
                 </span>,
               ]}
             />
@@ -1551,6 +1666,23 @@ export default function GuideTab({ darkMode = false }) {
                   <strong className="text-blue-500">Momentum Score</strong> —
                   recent-form quality and directional strength.
                 </span>,
+                <span key="5">
+                  <strong className="text-blue-500">Outlier Edge</strong> —
+                  statistical anomaly where multiple independent metrics (table
+                  gap, PPG delta, goal tempo, clean sheets, H2H, or bookmaker
+                  mispricing) strongly converge without trap flags.
+                </span>,
+                <span key="6">
+                  <strong className="text-blue-500">Consensus Count</strong> —
+                  number of independent analytical signals confirming a
+                  Multi-Bet leg (Poisson xG, season splits, last-5 scorelines,
+                  table/PPG rank, H2H, and bookmaker EV alignment).
+                </span>,
+                <span key="7">
+                  <strong className="text-blue-500">Postponed (48h)</strong> —
+                  match with no recorded official score 48 hours past kickoff,
+                  automatically settled as 1.00x void in slips and tickets.
+                </span>,
               ]}
             />
           </Card>
@@ -1576,9 +1708,9 @@ export default function GuideTab({ darkMode = false }) {
               darkMode={darkMode}
               items={[
                 "Use Home tab for summary access.",
-                "Use Explore with advanced filters and thresholds.",
-                "Use Compare for recent form and H2H.",
-                "Use Team Compare workspace for cross-team review.",
+                "Use Explore with advanced filters and Outlier Edge highlights.",
+                "Use Compare for League Table positions, recent form, and H2H.",
+                "Use Multi-Bets 2x, 3x & Daily Top 5–15 Statistical Picks.",
               ]}
             />
           </Card>
@@ -1602,10 +1734,10 @@ export default function GuideTab({ darkMode = false }) {
             <BulletList
               darkMode={darkMode}
               items={[
-                "Start from Home tab.",
-                "Use Auto Pick for fast workflow building.",
-                "Use Compare Intelligence for premium explanations.",
-                "Use AI Insight in match cards.",
+                "Start from Home tab and access 5x / 10x / Jackpot Multi-Bets.",
+                "Use Auto Pick, Performance Tracker, and DB-powered Sandbox.",
+                "Use Compare Intelligence & AI Insight in match cards.",
+                "Enable 1-click Telegram Bot Alerts in Settings.",
               ]}
             />
           </Card>
@@ -1661,9 +1793,10 @@ export default function GuideTab({ darkMode = false }) {
             <BulletList
               darkMode={darkMode}
               items={[
-                <span key="1"><strong className="text-blue-500">Filters:</strong> Adjust Minimum Chance, Minimum Rating, and Market Type.</span>,
-                <span key="2"><strong className="text-blue-500">Assumed Odds:</strong> Set an expected average odds line to calculate hypothetical ROI and profit margins over historical matches.</span>,
-                <span key="3"><strong className="text-blue-500">Insights:</strong> See Win Rate, Net Profit/Loss, Maximum Drawdowns, and Longest Winning/Losing Streaks.</span>,
+                <span key="1"><strong className="text-blue-500">DB-First Outcomes:</strong> Sandbox reads official match scores directly from the Postgres database (hydrated alongside Past Results and Match Cards) with zero external Google Sheet lag.</span>,
+                <span key="2"><strong className="text-blue-500">Filters:</strong> Adjust Minimum Chance, Minimum Rating, and Market Type.</span>,
+                <span key="3"><strong className="text-blue-500">Assumed Odds:</strong> Set an expected average odds line to calculate hypothetical ROI and profit margins over historical matches.</span>,
+                <span key="4"><strong className="text-blue-500">Insights:</strong> See Win Rate, Net Profit/Loss, Maximum Drawdowns, and Longest Winning/Losing Streaks.</span>,
               ]}
             />
           </div>
@@ -1672,8 +1805,121 @@ export default function GuideTab({ darkMode = false }) {
 
       {/* 20 */}
       <section>
+        <SectionTitle darkMode={darkMode} icon={Zap}>
+          20. Multi-Bets Engine, Tiered Staking & Settlement Rules
+        </SectionTitle>
+        <Card darkMode={darkMode} className="space-y-6">
+          <div>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              Multi-Signal Accumulator Selection
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Curated accumulators (2x, 3x, 5x, 10x, Daily Top 5–15 Statistical
+              Picks, and Progressive Jackpots from Weekend 1,000x+ to 30-day
+              Ultra Marathon 5,000x+) score every fixture across independent
+              quantitative pillars:
+            </Paragraph>
+            <BulletList
+              darkMode={darkMode}
+              items={[
+                "7x7 bivariate Poisson grid across 1X2, Double Chance, BTTS, O/U 1.5/2.5/3.5, and Combo markets (including 1X & Over 1.5 and Home & Over 1.5).",
+                "Multi-factor Consensus gating combining season home/away splits, recent 5-match form & scorelines, league table rank/PPG gap, H2H history, score-distribution matrices, and verified bookmaker EV.",
+                "Strict trap & variance protection blocking high-tempo Under 3.5 / Under 2.5 traps, flagging coinflip 1X2 traps, excluding already kicked-off or finished matches, and capping bloated leg counts.",
+              ]}
+            />
+          </div>
+
+          <div>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              Odds-Tiered Multi-Bet Staking Schedule
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Instead of risking flat ₦1,000 on every slip, stakes automatically
+              scale down as combined odds and variance increase:
+            </Paragraph>
+            <DataTable
+              darkMode={darkMode}
+              headers={["Combined Odds Tier", "Auto Stake", "Bankroll Rationale"]}
+              rows={MULTI_BET_STAKE_ROWS}
+            />
+          </div>
+
+          <div>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              48-Hour Postponed Settlement & DB Outcome Sync
+            </h3>
+            <BulletList
+              darkMode={darkMode}
+              items={[
+                "Official FT scores flow from the Missing Scores endpoint directly into Postgres (matches_cache) so Match Cards, Past Results Archive, Sandbox, Multi-Bet Ledger, and Performance Tracker stay synchronized.",
+                "If a match still has no official outcome 48 hours after its scheduled kickoff (Africa/Lagos WAT), it is automatically declared Postponed, removed from active slip multipliers (1.00x), and never counted as a loss.",
+              ]}
+            />
+          </div>
+        </Card>
+      </section>
+
+      {/* 21 */}
+      <section>
         <SectionTitle darkMode={darkMode} icon={Terminal}>
-          20. Usage Limits & Tracking
+          21. Admin FutureBet Intelligence Bot & Telegram Alerts
+        </SectionTitle>
+        <Card darkMode={darkMode} className="space-y-6">
+          <div>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              FutureBet Admin Bot (gemini-3.5-flash-lite)
+            </h3>
+            <BulletList
+              darkMode={darkMode}
+              items={[
+                "Admin-exclusive interactive assistant powered by gemini-3.5-flash-lite with full read access to cached fixtures, league standings, team statistics, outlier signals, and slip performance while keeping regular users' private data strictly isolated.",
+                "Outputs clean structured intelligence briefs and renders per-match Add to Betslip buttons next to recommended fixtures for instant ticket construction.",
+                "Complements the gemini-4-hydrogen BetSlip engines (AI Recommend Slip and AI Risk Analysis).",
+              ]}
+            />
+          </div>
+          <div>
+            <h3
+              className={cn(
+                "text-lg font-black mb-3",
+                darkMode ? "text-white" : "text-gray-900"
+              )}
+            >
+              1-Click Telegram Bot & Web Push Alerts
+            </h3>
+            <Paragraph darkMode={darkMode}>
+              Open Settings to enable browser push notifications or connect your
+              Telegram account in one tap (tap Connect, press Start in
+              Telegram, and click Verify) to receive automated pick alerts.
+            </Paragraph>
+          </div>
+        </Card>
+      </section>
+
+      {/* 22 */}
+      <section>
+        <SectionTitle darkMode={darkMode} icon={Terminal}>
+          22. Usage Limits & Tracking
         </SectionTitle>
         <Card darkMode={darkMode} className="space-y-6">
           <div>
@@ -1717,10 +1963,10 @@ export default function GuideTab({ darkMode = false }) {
         </Card>
       </section>
 
-      {/* 21 */}
+      {/* 23 */}
       <section>
         <SectionTitle darkMode={darkMode} icon={AlertTriangle}>
-          21. Troubleshooting Guide
+          23. Troubleshooting Guide
         </SectionTitle>
         <Card darkMode={darkMode} className="space-y-6">
           <div>
@@ -1762,10 +2008,10 @@ export default function GuideTab({ darkMode = false }) {
         </Card>
       </section>
 
-      {/* 22 */}
+      {/* 24 */}
       <section>
         <SectionTitle darkMode={darkMode} icon={Zap}>
-          22. Upgrade Guidance Summary
+          24. Upgrade Guidance Summary
         </SectionTitle>
         <Card darkMode={darkMode} className="space-y-8">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

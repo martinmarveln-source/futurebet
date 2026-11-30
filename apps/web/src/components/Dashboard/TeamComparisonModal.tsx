@@ -123,7 +123,7 @@ const TEAM_COMPARISON_MODAL_GUIDE = [
     title: "Overview",
     access: "Free+",
     description:
-      "Quick matchup summary, form snapshot, league position, and structural read before diving deeper.",
+      "Header displays League Table Positions right below team names ahead of recent form, plus Tale of the Tape bars and matchup structure.",
   },
   {
     key: "stats",
@@ -137,7 +137,7 @@ const TEAM_COMPARISON_MODAL_GUIDE = [
     title: "Recent",
     access: "Silver+",
     description:
-      "Last matches for both teams to measure momentum, short-term form, and whether a side is currently stable or inconsistent.",
+      "Last matches for both teams to measure momentum, scoreline tempo, and whether a side is surging or slumping.",
   },
   {
     key: "h2h",
@@ -151,15 +151,25 @@ const TEAM_COMPARISON_MODAL_GUIDE = [
     title: "Intelligence",
     access: "Premium+",
     description:
-      "Premium AI-style breakdown with outcome probabilities, fair odds, simulation insights, risk flags, and stake guidance.",
+      "Premium AI-style breakdown with outcome probabilities, Outlier Edge factors, fair odds, simulation insights, risk flags, and stake guidance.",
   },
 ];
 
 const TEAM_COMPARISON_MODAL_GLOSSARY = [
   {
+    term: "League Table Position",
+    meaning:
+      "Shown directly under each team name above recent form for instant standing and table-gap context.",
+  },
+  {
     term: "PPG",
     meaning:
       "Points Per Game. Higher values usually reflect stronger league performance.",
+  },
+  {
+    term: "Outlier Edge",
+    meaning:
+      "Detects converged statistical mismatches (table gap, PPG delta, clean-sheet lock, recent goal tempo) while screening out favorite/Under traps.",
   },
   {
     term: "BTTS %",

@@ -2001,6 +2001,18 @@ export default function VipPick({ darkMode = false }) {
                   latest refresh is older than normal.
                 </p>
                 <p>
+                  <b>Outlier Edge & Consensus</b> highlights picks where
+                  Poisson xG, recent scoreline tempo, table position, clean-sheet
+                  defense, and +EV probabilities align while filtering out
+                  high-risk Under traps and coinflip favorites.
+                </p>
+                <p>
+                  <b>48h Postponed Settlement</b> declares any match without an
+                  official DB score 48 hours after kickoff as{" "}
+                  <b>Postponed</b> so unresolved fixtures never linger as false
+                  losses.
+                </p>
+                <p>
                   <b>Using saved data</b> means the page is showing the last
                   stored VIP result when a fresh fetch is unavailable.
                 </p>

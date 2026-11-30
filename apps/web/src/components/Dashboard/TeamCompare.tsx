@@ -1218,7 +1218,13 @@ const TEAM_COMPARE_GUIDE_CARDS = [
     title: "League Context",
     tone: "amber",
     description:
-      "Displays position, leader gap, goal difference, pressure label, and a mini league-table window around the selected team.",
+      "Displays live league table positions right below team names ahead of recent form, leader gap, goal difference, pressure label, and mini league-table window.",
+  },
+  {
+    title: "Outlier & Trap Guards",
+    tone: "rose",
+    description:
+      "Identifies multi-factor statistical outliers (table disparity, scoring surges, clean-sheet locks, +EV mispricing) while flagging favorite and Under-goal traps.",
   },
   {
     title: "Recommendation DNA",

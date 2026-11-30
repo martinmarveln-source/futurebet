@@ -1180,11 +1180,15 @@ export default function PerformanceTracker({ darkMode }) {
               enough to cover ticket stakes before local tickets sync.
             </p>
             <p>
-              <b>Stake</b> is the amount placed on a ticket.
+              <b>Stake</b> is the amount placed on a ticket. Curated{" "}
+              <b>Multi-Bet (CURATED-*)</b> tickets automatically scale stake
+              by combined odds tier (₦1,000 below 15x, ₦500 for 15x–99x, ₦300 for
+              100x–999x, ₦200 for 1,000x–4,999x, and ₦100 for 5,000x+).
             </p>
             <p>
-              <b>Total Odds</b> is the combined ticket price. VOID selections
-              are excluded from the auto-calculated ticket odds.
+              <b>Total Odds</b> is the combined ticket price. <b>VOID</b> and{" "}
+              <b>POSTPONED</b> selections are excluded at 1.00x from the
+              auto-calculated ticket odds.
             </p>
             <p>
               <b>Potential</b> is the estimated return for a winning ticket,
