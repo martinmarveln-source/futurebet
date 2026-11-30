@@ -1,10 +1,13 @@
 import type { Metadata } from "next";
 import StatsInsightsClient from "./StatsInsightsClient";
-import sql from "@/app/api/utils/sql";
 import { getStatsCoverageCounts } from "@/lib/weeklyBenchmark";
 
+export const dynamic = "force-dynamic";
+
 export async function generateMetadata(): Promise<Metadata> {
-  const counts = await getStatsCoverageCounts(sql);
+  const counts = process.env.DATABASE_URL
+    ? await getStatsCoverageCounts((await import("@/app/api/utils/sql")).default)
+    : { countries: 0, leagues: 0, teams: 0 };
   const leagueScope =
     counts.leagues > 0 ? `${counts.leagues} global leagues` : "global football leagues";
 

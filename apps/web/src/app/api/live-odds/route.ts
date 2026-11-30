@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import sql from "../utils/sql";
+import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 
 const LIVE_ODDS_CACHE_TTL = 15 * 60 * 1000;
 let liveOddsCache: { data: any; ts: number } | null = null;
@@ -30,13 +31,29 @@ export async function GET() {
         "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800",
       },
     });
-  } catch (error) {
+  } catch (error: any) {
     console.error("Live odds fetch error:", error);
+    const outage = isDatabaseOutageError(error);
+    void reportIssueToTelegram({
+      source: "server",
+      title: outage ? "Live Odds DB Reconnecting" : "Live Odds Fetch Error",
+      message: error?.message || String(error || "Live odds query error"),
+      path: "/api/live-odds",
+      statusCode: outage ? 503 : 500,
+    });
     if (liveOddsCache?.data) {
       return NextResponse.json(liveOddsCache.data, {
         headers: { "Cache-Control": "public, s-maxage=120" },
       });
     }
-    return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
+    return NextResponse.json(
+      {
+        error: outage
+          ? "Live odds feed is temporarily reconnecting. Please retry shortly."
+          : "Unable to load live odds right now.",
+        code: outage ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR",
+      },
+      { status: outage ? 503 : 500 }
+    );
   }
 }

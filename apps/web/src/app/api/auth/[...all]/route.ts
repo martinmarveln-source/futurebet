@@ -38,6 +38,18 @@ async function safeAuthHandler(
     }
   }
 
+  let signOutUser: { id?: string; email?: string } | null = null;
+  if (method === "POST" && authPath.includes("/sign-out")) {
+    try {
+      const s = await auth.api.getSession({ headers: req.headers });
+      if (s?.user) {
+        signOutUser = { id: s.user.id, email: s.user.email };
+      }
+    } catch {
+      // ignore pre-signout session lookup errors
+    }
+  }
+
   try {
     if (method === "POST" && authPath.includes("/sign-in") && bodyEmail) {
       try {
@@ -55,16 +67,8 @@ async function safeAuthHandler(
     if (res.ok && method === "POST") {
       if (bodyEmail) {
         invalidateUserTierCache({ email: bodyEmail });
-      } else if (authPath.includes("/sign-out")) {
-        // Clear any stale cached permission state on sign-out
-        try {
-          const s = await auth();
-          if (s?.user?.id || s?.user?.email) {
-            invalidateUserTierCache({ id: s.user.id, email: s.user.email });
-          }
-        } catch {
-          // ignore
-        }
+      } else if (signOutUser?.id || signOutUser?.email) {
+        invalidateUserTierCache({ id: signOutUser.id, email: signOutUser.email });
       }
     }
     if (res.status >= 500) {
