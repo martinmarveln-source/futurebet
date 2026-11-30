@@ -6,6 +6,10 @@ interface WeeklySummaryEmailProps {
   totalProfit?: string;
   totalBets?: number;
   vipWinRate?: number;
+  evaluatedMatches?: number;
+  benchmarkRoiPct?: number;
+  peakEdgePct?: number;
+  upcomingPicksCount?: number;
   isPremium?: boolean;
   isSilver?: boolean;
   tier?: "free" | "silver" | "premium" | "admin";
@@ -18,17 +22,32 @@ interface WeeklySummaryEmailProps {
  */
 export function WeeklySummaryEmail({
   userName = "FutureBet User",
-  winRate = 78,
+  winRate = 0,
   totalProfit = "+₦0",
   totalBets = 0,
-  vipWinRate = 82,
+  vipWinRate = 0,
+  evaluatedMatches = 0,
+  benchmarkRoiPct = 0,
+  peakEdgePct = 0,
+  upcomingPicksCount = 0,
   isPremium = false,
   isSilver = false,
   tier = "free",
   isZeroBets,
 }: WeeklySummaryEmailProps) {
   const effectiveIsZero = isZeroBets !== undefined ? isZeroBets : totalBets === 0;
-  const effectiveVipRate = vipWinRate && vipWinRate > 0 ? vipWinRate : 82;
+  const effectiveVipRate = Number.isFinite(Number(vipWinRate)) ? Number(vipWinRate) : 0;
+  const effectiveEvaluated = Math.max(0, Number(evaluatedMatches) || 0);
+  const effectiveRoi = Number.isFinite(Number(benchmarkRoiPct)) ? Number(benchmarkRoiPct) : 0;
+  const effectivePeakEdge = Number.isFinite(Number(peakEdgePct)) ? Number(peakEdgePct) : 0;
+  const effectiveUpcoming = Math.max(0, Number(upcomingPicksCount) || 0);
+  const hasBenchmarkRoi = effectiveEvaluated > 0 || effectiveRoi !== 0;
+  const zeroCard2Label = hasBenchmarkRoi ? "7-Day Model ROI" : "Peak Value Edge";
+  const zeroCard2Value = hasBenchmarkRoi
+    ? `${effectiveRoi >= 0 ? "+" : ""}${effectiveRoi.toFixed(1)}% ROI`
+    : effectivePeakEdge > 0
+    ? `+${effectivePeakEdge.toFixed(1)}% EV`
+    : "0.0% ROI";
 
   // Determine user level
   const isVipTier = isPremium || tier === "premium" || tier === "admin";
@@ -50,18 +69,22 @@ export function WeeklySummaryEmail({
   let greetingMessage = "";
   if (effectiveIsZero) {
     if (isVipTier) {
-      greetingMessage = `You haven't logged any tickets this week. While you took a breather, our VIP models maintained a stellar ${effectiveVipRate}% benchmark accuracy across weekend fixtures.`;
+      greetingMessage = effectiveEvaluated > 0
+        ? `You haven't logged any tickets this week. Across ${effectiveEvaluated} evaluated picks, our VIP models delivered a ${effectiveVipRate}% benchmark accuracy over the last 7 days.`
+        : `You haven't logged any tickets this week. Explore today's and upcoming VIP algorithmic picks ready in the terminal.`;
     } else if (isSilverTier) {
-      greetingMessage = `You haven't logged any tickets this week. Your Silver limits are ready for the weekend. Track your tickets to monitor your personal strike rate!`;
+      greetingMessage = `You haven't logged any tickets this week. Your Silver limits are ready for upcoming fixtures. Track your tickets to monitor your personal strike rate!`;
     } else {
-      greetingMessage = `FutureBet AI algorithms hit ${effectiveVipRate}% accuracy across European matches this week. Here is what you missed with Free tier.`;
+      greetingMessage = effectiveEvaluated > 0
+        ? `FutureBet AI algorithms hit ${effectiveVipRate}% accuracy across ${effectiveEvaluated} evaluated fixtures over the last 7 days. Here is what you missed with Free tier.`
+        : `Explore FutureBet AI probabilities, live odds comparisons, and ${effectiveUpcoming} upcoming qualifying picks across active leagues.`;
     }
   } else {
     const isProfitable = !totalProfit.includes("-") && totalProfit !== "+₦0" && totalProfit !== "₦0";
     if (isProfitable) {
       greetingMessage = `Outstanding week! You locked in a ${totalProfit} net return across ${totalBets} tracked bets with a ${winRate}% strike rate. You're making the model work for you!`;
     } else {
-      greetingMessage = `Here is your 7-day betting recap. Despite variance this week across ${totalBets} tickets, our weekend high-conviction models have recalibrated for positive expected value (+EV).`;
+      greetingMessage = `Here is your 7-day betting recap across ${totalBets} tracked tickets. Check your settlement breakdown and upcoming high-conviction fixtures in the terminal.`;
     }
   }
 
@@ -187,17 +210,17 @@ export function WeeklySummaryEmail({
                 </td>
                 <td style={{ padding: "0 5px", width: "33%" }}>
                   <div style={statBoxStyle}>
-                    <p style={statLabelStyle}>{effectiveIsZero ? "Top +EV Hit" : "Net Profit"}</p>
+                    <p style={statLabelStyle}>{effectiveIsZero ? zeroCard2Label : "Net Profit"}</p>
                     <p style={{ ...statValueStyle, color: effectiveIsZero ? "#f59e0b" : totalProfit.includes('-') ? "#ef4444" : "#10b981" }}>
-                      {effectiveIsZero ? "+21.4% ROI" : totalProfit}
+                      {effectiveIsZero ? zeroCard2Value : totalProfit}
                     </p>
                   </div>
                 </td>
                 <td style={{ padding: "0 0 0 5px", width: "33%" }}>
                   <div style={statBoxStyle}>
-                    <p style={statLabelStyle}>{effectiveIsZero ? "Weekend Slate" : "VIP Accuracy"}</p>
+                    <p style={statLabelStyle}>{effectiveIsZero ? "Upcoming Slate" : "VIP Accuracy"}</p>
                     <p style={{ ...statValueStyle, color: "#38bdf8" }}>
-                      {effectiveIsZero ? "16 Picks" : `${effectiveVipRate}%`}
+                      {effectiveIsZero ? `${effectiveUpcoming} ${effectiveUpcoming === 1 ? "Pick" : "Picks"}` : `${effectiveVipRate}%`}
                     </p>
                   </div>
                 </td>

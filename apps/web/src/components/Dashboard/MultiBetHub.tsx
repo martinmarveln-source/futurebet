@@ -511,7 +511,11 @@ export default function MultiBetHub({
       slip.matches.forEach((leg: any, idx: number) => {
         const cleanLeague = formatSlipLeague(leg.country, leg.league);
         const marketLabel = formatSlipMarketLabel(leg.selectedMarket, leg.selectedOption);
-        const oddsPart = Number(leg.odds || 0) > 1 ? ` @ ${Number(leg.odds).toFixed(2)}` : ` (${leg.confidence || 70}% Model)`;
+        const oddsPart = Number(leg.odds || 0) > 1
+          ? ` @ ${Number(leg.odds).toFixed(2)}`
+          : leg.confidence
+          ? ` (${leg.confidence}% Model)`
+          : " (Model Pick)";
         lines.push(
           `${idx + 1}. *${leg.match}* (${cleanLeague})\n   👉 Pick: ${marketLabel}${oddsPart}`
         );
@@ -1114,7 +1118,9 @@ export default function MultiBetHub({
                                     <div className="text-[10px] font-mono text-slate-400 font-bold mt-0.5">
                                       {Number(leg.odds || 0) > 1
                                         ? `@${Number(leg.odds).toFixed(2)}`
-                                        : `${leg.confidence || 70}% Model`}
+                                        : leg.confidence
+                                        ? `${leg.confidence}% Model`
+                                        : "Model Pick"}
                                     </div>
                                   </div>
 
@@ -2008,7 +2014,9 @@ export default function MultiBetHub({
                                             <div className="text-[10px] font-mono text-slate-400 font-bold mt-0.5">
                                               {Number(leg.odds || 0) > 1
                                                 ? `@${Number(leg.odds).toFixed(2)}`
-                                                : `${leg.confidence || 70}% Model`}
+                                                : leg.confidence
+                                                ? `${leg.confidence}% Model`
+                                                : "Model Pick"}
                                             </div>
                                           </div>
 

@@ -293,6 +293,7 @@ export async function buildAdminBotContext(
     sql`
       SELECT id, title, preset_tier, scope, combined_odds, confidence, status, created_date, settled_date, matches
       FROM curated_multi_bet_history
+      WHERE id NOT IN ('banker_2x_seed_01', 'value_3x_seed_02', 'multi_5x_seed_03', 'banker_2x_seed_04')
       ORDER BY created_date DESC, created_at DESC
       LIMIT 12
     `.catch(() => []),

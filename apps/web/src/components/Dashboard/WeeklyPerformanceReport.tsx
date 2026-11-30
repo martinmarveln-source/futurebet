@@ -69,6 +69,18 @@ export default function WeeklyPerformanceReport({
     refetchOnWindowFocus: false,
   });
 
+  const { data: benchmarkData, isLoading: benchmarkLoading } = useQuery({
+    queryKey: ["weeklyBenchmark"],
+    queryFn: async () => {
+      const res = await fetch("/api/weekly-benchmark");
+      if (!res.ok) return null;
+      return res.json();
+    },
+    staleTime: 15 * 60 * 1000,
+    gcTime: 30 * 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+
   const stats = useMemo(() => {
     if (!data?.tickets) return { winRate: 0, profit: 0, bets: 0, won: 0, lost: 0 };
 
@@ -114,13 +126,25 @@ export default function WeeklyPerformanceReport({
   }, [data]);
 
   const isZeroBets = stats.bets === 0;
-  const benchmarkAccuracy = data?.vipStats?.winRate && data.vipStats.winRate > 0 ? data.vipStats.winRate : 82;
+  const liveBenchmark = benchmarkData || (data?.vipStats ? { ...data.vipStats, topModelHit: data?.topModelHit } : null);
+  const benchmarkAccuracy = Number(liveBenchmark?.winRate ?? 0);
+  const benchmarkTotal = Math.max(0, Number(liveBenchmark?.total ?? 0));
+  const benchmarkWon = Math.max(0, Number(liveBenchmark?.won ?? 0));
+  const benchmarkLost = Math.max(0, Number(liveBenchmark?.lost ?? 0));
+  const benchmarkRoiPct = Number(liveBenchmark?.roiPct ?? 0);
+  const benchmarkPeakEdge = Number(liveBenchmark?.peakEdgePct ?? 0);
+  const benchmarkUpcomingPicks = Math.max(0, Number(liveBenchmark?.upcomingPicks ?? 0));
+  const benchmarkUpcomingVipPicks = Math.max(0, Number(liveBenchmark?.upcomingVipPicks ?? 0));
+  const hasBenchmarkRoi = benchmarkTotal > 0 || benchmarkRoiPct !== 0;
+  const formattedBenchmarkRoi = `${benchmarkRoiPct >= 0 ? "+" : ""}${benchmarkRoiPct.toFixed(1)}% ROI`;
+  const formattedPeakEdge = `+${benchmarkPeakEdge.toFixed(1)}% EV`;
   const profitFormatted = `${stats.profit >= 0 ? "+" : "-"}${formatNaira(Math.abs(stats.profit))}`;
 
   // Top model hit of the week (only from verified settled matches with real FT score)
   const topHit = useMemo(() => {
     // 1. Check if backend returned a verified top model hit from settled matches
     if (data?.topModelHit) return data.topModelHit;
+    if (liveBenchmark?.topModelHit) return liveBenchmark.topModelHit;
 
     // 2. Check if user's own tickets have any settled won selections with real FT score
     if (data?.tickets && Array.isArray(data.tickets)) {
@@ -144,7 +168,7 @@ export default function WeeklyPerformanceReport({
     }
 
     return null;
-  }, [data]);
+  }, [data, liveBenchmark]);
 
   // Smart Contextual Messaging
   const messageConfig = useMemo(() => {
@@ -152,7 +176,10 @@ export default function WeeklyPerformanceReport({
       if (effectiveIsVip) {
         return {
           title: `Hi ${userName}, here is your VIP Weekly Intelligence`,
-          subtitle: `No personal tickets were logged over the last 7 days. Meanwhile, FutureBet's VIP algorithms delivered an exceptional ${benchmarkAccuracy}% strike rate. Lock in this weekend's early lines!`,
+          subtitle:
+            benchmarkTotal > 0
+              ? `No personal tickets were logged over the last 7 days. Meanwhile, across ${benchmarkTotal} evaluated picks, FutureBet's VIP algorithms delivered a ${benchmarkAccuracy}% strike rate.`
+              : `No personal tickets were logged over the last 7 days. Explore upcoming VIP picks and live model edges in the terminal.`,
           badge: "VIP GOLD ACCESS",
           badgeColor: "border-amber-400/40 bg-amber-500/15 text-amber-300",
           icon: Crown,
@@ -161,7 +188,7 @@ export default function WeeklyPerformanceReport({
       if (effectiveIsSilver) {
         return {
           title: `Hi ${userName}, here is your Silver Weekly Overview`,
-          subtitle: `No bets recorded this week. Your Silver model quotas are fresh and ready for the weekend fixtures. Track your tickets to monitor your strike rate and ROI!`,
+          subtitle: `No bets recorded this week. Your Silver model quotas are fresh and ${benchmarkUpcomingPicks} upcoming picks are ready. Track your tickets to monitor your strike rate and ROI!`,
           badge: "SILVER ANALYST",
           badgeColor: "border-blue-400/40 bg-blue-500/15 text-blue-300",
           icon: Shield,
@@ -170,7 +197,10 @@ export default function WeeklyPerformanceReport({
       if (effectiveIsAdmin) {
         return {
           title: `Hi ${userName}, Master Intelligence Overview`,
-          subtitle: `Admin clearance active. Live model accuracy is currently holding at ${benchmarkAccuracy}% across European leagues with high positive EV calibration.`,
+          subtitle:
+            benchmarkTotal > 0
+              ? `Admin clearance active. Live 7-day model accuracy is holding at ${benchmarkAccuracy}% across ${benchmarkTotal} evaluated fixtures (${benchmarkWon}W/${benchmarkLost}L).`
+              : `Admin clearance active. Live tracking is active with ${benchmarkUpcomingPicks} upcoming picks ready.`,
           badge: "ADMIN CLEARANCE",
           badgeColor: "border-indigo-400/40 bg-indigo-500/15 text-indigo-300",
           icon: Zap,
@@ -178,7 +208,10 @@ export default function WeeklyPerformanceReport({
       }
       return {
         title: `Hi ${userName}, Weekly AI Performance Recap`,
-        subtitle: `Our predictive models delivered an ${benchmarkAccuracy}% win rate across European league fixtures this week. Upgrade your account to unlock early-line value.`,
+        subtitle:
+          benchmarkTotal > 0
+            ? `Our predictive models delivered a ${benchmarkAccuracy}% win rate across ${benchmarkTotal} evaluated fixtures this week. Upgrade your account to unlock full early-line value.`
+            : `Track live match probabilities, historical league splits, and ${benchmarkUpcomingPicks} upcoming high-conviction fixtures. Upgrade anytime to unlock full VIP insights.`,
         badge: "FREE TIER",
         badgeColor: "border-gray-500/30 bg-gray-500/10 text-gray-300",
         icon: Sparkles,
@@ -198,12 +231,27 @@ export default function WeeklyPerformanceReport({
 
     return {
       title: `Weekly Performance Summary, ${userName}`,
-      subtitle: `A tough variance stretch across ${stats.bets} tickets. Our model risk controls and weekend value picks have recalibrated for high-conviction positive expected value (+EV).`,
+      subtitle: `A tough variance stretch across ${stats.bets} tickets. Review your settled selections and upcoming model value edges in the terminal.`,
       badge: effectiveIsVip ? "VIP GOLD ACCESS" : effectiveIsSilver ? "SILVER ANALYST" : "TRACKED SLIP",
       badgeColor: "border-amber-400/40 bg-amber-500/15 text-amber-300",
       icon: Activity,
     };
-  }, [isZeroBets, effectiveIsVip, effectiveIsSilver, effectiveIsAdmin, userName, benchmarkAccuracy, stats.bets, stats.profit, stats.winRate, profitFormatted]);
+  }, [
+    isZeroBets,
+    effectiveIsVip,
+    effectiveIsSilver,
+    effectiveIsAdmin,
+    userName,
+    benchmarkAccuracy,
+    benchmarkTotal,
+    benchmarkWon,
+    benchmarkLost,
+    benchmarkUpcomingPicks,
+    stats.bets,
+    stats.profit,
+    stats.winRate,
+    profitFormatted,
+  ]);
 
   const BadgeIcon = messageConfig.icon;
 
@@ -286,6 +334,10 @@ export default function WeeklyPerformanceReport({
           winRate={stats.winRate}
           totalProfit={profitFormatted}
           vipWinRate={benchmarkAccuracy}
+          evaluatedMatches={benchmarkTotal}
+          benchmarkRoiPct={benchmarkRoiPct}
+          peakEdgePct={benchmarkPeakEdge}
+          upcomingPicksCount={benchmarkUpcomingPicks}
           totalBets={stats.bets}
           isZeroBets={isZeroBets}
         />
@@ -361,10 +413,18 @@ export default function WeeklyPerformanceReport({
                   <Target size={15} className="text-emerald-400" />
                 </div>
                 <div className="text-2xl sm:text-3xl font-black text-emerald-400 tracking-tight">
-                  {isZeroBets ? `${benchmarkAccuracy}%` : `${stats.winRate}%`}
+                  {isZeroBets
+                    ? benchmarkLoading && !liveBenchmark
+                      ? "—"
+                      : `${benchmarkAccuracy}%`
+                    : `${stats.winRate}%`}
                 </div>
                 <span className="text-[11px] text-gray-400 mt-1 block">
-                  {isZeroBets ? "28 Matches Evaluated" : `${stats.won}W / ${stats.lost}L Settled`}
+                  {isZeroBets
+                    ? benchmarkLoading && !liveBenchmark
+                      ? "Loading live stats..."
+                      : `${benchmarkTotal} ${benchmarkTotal === 1 ? "Match" : "Matches"} Evaluated`
+                    : `${stats.won}W / ${stats.lost}L Settled`}
                 </span>
               </div>
 
@@ -378,23 +438,54 @@ export default function WeeklyPerformanceReport({
               >
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                    {isZeroBets ? "Peak Value Edge" : "Net Profit"}
+                    {isZeroBets
+                      ? hasBenchmarkRoi
+                        ? "7-Day Model ROI"
+                        : "Peak Value Edge"
+                      : "Net Profit"}
                   </span>
-                  <TrendingUp size={15} className={isZeroBets ? "text-amber-400" : stats.profit >= 0 ? "text-emerald-400" : "text-rose-400"} />
+                  <TrendingUp
+                    size={15}
+                    className={
+                      isZeroBets
+                        ? hasBenchmarkRoi && benchmarkRoiPct < 0
+                          ? "text-rose-400"
+                          : "text-amber-400"
+                        : stats.profit >= 0
+                        ? "text-emerald-400"
+                        : "text-rose-400"
+                    }
+                  />
                 </div>
                 <div
                   className={`text-2xl sm:text-3xl font-black tracking-tight ${
                     isZeroBets
-                      ? "text-amber-400"
+                      ? hasBenchmarkRoi && benchmarkRoiPct < 0
+                        ? "text-rose-400"
+                        : "text-amber-400"
                       : stats.profit >= 0
                       ? "text-emerald-400"
                       : "text-rose-400"
                   }`}
                 >
-                  {isZeroBets ? "+21.4% ROI" : profitFormatted}
+                  {isZeroBets
+                    ? benchmarkLoading && !liveBenchmark
+                      ? "—"
+                      : hasBenchmarkRoi
+                      ? formattedBenchmarkRoi
+                      : benchmarkPeakEdge > 0
+                      ? formattedPeakEdge
+                      : "0.0% ROI"
+                    : profitFormatted}
                 </div>
                 <span className="text-[11px] text-gray-400 mt-1 block">
-                  {isZeroBets ? "Top +EV Model Gap" : `${stats.bets} Slips Settled`}
+                  {isZeroBets
+                    ? hasBenchmarkRoi
+                      ? `${benchmarkWon}W / ${benchmarkLost}L Flat-Stake Yield`
+                      : benchmarkPeakEdge > 0
+                      ? "Top Upcoming +EV Model Gap"
+                      : "Awaiting Settled Picks"
+                    : `${stats.bets} Slips Settled`}
                 </span>
               </div>
 
@@ -408,15 +499,23 @@ export default function WeeklyPerformanceReport({
               >
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                    {isZeroBets ? "Weekend Slate" : "VIP Accuracy"}
+                    {isZeroBets ? "Upcoming Slate" : "VIP Accuracy"}
                   </span>
                   <Sparkles size={15} className="text-blue-400" />
                 </div>
                 <div className="text-2xl sm:text-3xl font-black text-blue-400 tracking-tight">
-                  {isZeroBets ? "16 Picks Ready" : `${benchmarkAccuracy}%`}
+                  {isZeroBets
+                    ? benchmarkLoading && !liveBenchmark
+                      ? "—"
+                      : `${benchmarkUpcomingPicks} ${benchmarkUpcomingPicks === 1 ? "Pick" : "Picks"} Ready`
+                    : `${benchmarkAccuracy}%`}
                 </div>
                 <span className="text-[11px] text-gray-400 mt-1 block">
-                  {isZeroBets ? "Early Line Advantage" : "High-Conviction Tier"}
+                  {isZeroBets
+                    ? benchmarkUpcomingVipPicks > 0
+                      ? "VIP Algorithmic Slate"
+                      : "Next 3-Day Qualifying Slate"
+                    : `${benchmarkTotal} ${benchmarkTotal === 1 ? "Match" : "Matches"} Verified`}
                 </span>
               </div>
             </div>

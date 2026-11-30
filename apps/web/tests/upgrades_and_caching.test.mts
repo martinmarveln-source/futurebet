@@ -40,6 +40,9 @@ const cronHeartbeatMod = await import(
 const migrationsMod = await import(
   pathToFileURL(path.join(repoRoot, "apps/web/src/lib/migrations.ts")).href
 );
+const weeklyBenchmarkMod = await import(
+  pathToFileURL(path.join(repoRoot, "apps/web/src/lib/weeklyBenchmark.ts")).href
+);
 
 describe("Outlier Engine Detection & Chance Boosting", () => {
   it("returns neutral zero adjustments for empty match stats", () => {
@@ -855,5 +858,128 @@ describe("Neon Egress & Caching Optimizations", () => {
         `Cron route ${rel} must record its heartbeat via recordCronHeartbeat`
       );
     }
+  });
+
+  it("computes live weekly benchmarks from settled picks without hardcoded fallbacks", async () => {
+    const emptyRes = weeklyBenchmarkMod.computeWeeklyBenchmarkFromRows({
+      vipSettledRows: [],
+      sandboxSettledRows: [],
+      upcomingVipRows: [],
+      upcomingSlateMatchesCount: 0,
+    });
+    assert.equal(emptyRes.source, "empty");
+    assert.equal(emptyRes.winRate, 0);
+    assert.equal(emptyRes.total, 0);
+    assert.equal(emptyRes.roiPct, 0);
+    assert.equal(emptyRes.peakEdgePct, 0);
+    assert.equal(emptyRes.upcomingPicks, 0);
+    assert.equal(emptyRes.topModelHit, null);
+
+    const liveRes = weeklyBenchmarkMod.computeWeeklyBenchmarkFromRows({
+      vipSettledRows: [
+        {
+          match: "Arsenal vs Chelsea",
+          market: "1X2",
+          selection: "Home Win",
+          odds: 1.9,
+          ft_score: "2:1",
+        },
+        {
+          match: "Inter vs Milan",
+          market: "BTTS",
+          selection: "Yes",
+          odds: 1.7,
+          ft_score: "1:1",
+        },
+        {
+          match: "PSG vs Lyon",
+          market: "O/U 2.5",
+          selection: "Over 2.5",
+          odds: 1.8,
+          ft_score: "1:0",
+        },
+      ],
+      upcomingVipRows: [
+        { odds: 2.1, chance_percent: 65 }, // +36.5% EV
+        { odds: 1.5, chance_percent: 72 }, // +8.0% EV
+      ],
+      upcomingSlateMatchesCount: 11,
+    });
+    assert.equal(liveRes.source, "vip_picks");
+    assert.equal(liveRes.won, 2);
+    assert.equal(liveRes.lost, 1);
+    assert.equal(liveRes.total, 3);
+    assert.equal(liveRes.winRate, 67);
+    assert.equal(liveRes.roiPct, 20.0); // (1.9 + 1.7 - 3) / 3 * 100 = 20.0%
+    assert.equal(liveRes.peakEdgePct, 36.5);
+    assert.equal(liveRes.upcomingPicks, 2);
+    assert.equal(liveRes.topModelHit?.match, "Arsenal vs Chelsea");
+
+    // Verify 30-minute RAM cache for getWeeklyBenchmark & getStatsCoverageCounts
+    weeklyBenchmarkMod.resetWeeklyBenchmarkCacheForTests();
+    let sqlCalls = 0;
+    const mockSql: any = async (strings: TemplateStringsArray) => {
+      sqlCalls++;
+      const q = strings.join("?");
+      if (q.includes("FROM league_table_cache")) {
+        return [{ countries: 24, leagues: 92, teams: 1512 }];
+      }
+      if (q.includes("COUNT(*)::int AS cnt")) {
+        return [{ cnt: 9 }];
+      }
+      return [];
+    };
+
+    const b1 = await weeklyBenchmarkMod.getWeeklyBenchmark(mockSql);
+    const firstCalls = sqlCalls;
+    assert.ok(firstCalls >= 3);
+    assert.equal(b1.upcomingSlateMatches, 9);
+    const b2 = await weeklyBenchmarkMod.getWeeklyBenchmark(mockSql);
+    assert.equal(sqlCalls, firstCalls, "Expected cached weekly benchmark hit with 0 extra DB calls");
+    assert.equal(b2.upcomingSlateMatches, 9);
+
+    const c1 = await weeklyBenchmarkMod.getStatsCoverageCounts(mockSql);
+    const afterCov = sqlCalls;
+    assert.equal(c1.leagues, 92);
+    assert.equal(c1.teams, 1512);
+    const c2 = await weeklyBenchmarkMod.getStatsCoverageCounts(mockSql);
+    assert.equal(sqlCalls, afterCov, "Expected cached coverage counts hit with 0 extra DB calls");
+    assert.equal(c2.leagues, 92);
+
+    // Ensure hardcoded metrics remain completely eradicated from UI & API files
+    const weeklyReportSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/components/Dashboard/WeeklyPerformanceReport.tsx"),
+      "utf8"
+    );
+    assert.ok(!weeklyReportSrc.includes("28 Matches Evaluated"));
+    assert.ok(!weeklyReportSrc.includes("+21.4% ROI"));
+    assert.ok(!weeklyReportSrc.includes("16 Picks Ready"));
+    assert.ok(!/\b82\b/.test(weeklyReportSrc));
+    assert.ok(weeklyReportSrc.includes("/api/weekly-benchmark"));
+
+    const weeklyEmailSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/components/emails/WeeklySummaryEmail.tsx"),
+      "utf8"
+    );
+    assert.ok(!weeklyEmailSrc.includes("+21.4% ROI"));
+    assert.ok(!weeklyEmailSrc.includes("16 Picks"));
+    assert.ok(!/\b82\b/.test(weeklyEmailSrc));
+
+    const multiBetSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/app/api/multi-bet-presets/route.ts"),
+      "utf8"
+    );
+    assert.ok(!multiBetSrc.includes("seedRealisticHistoryIfSparse"));
+    assert.ok(!multiBetSrc.includes(": 142;"));
+    assert.ok(!multiBetSrc.includes(": 85;"));
+
+    const statsPageSrc = fs.readFileSync(path.join(repoRoot, "apps/web/src/app/stats/page.tsx"), "utf8");
+    const insightsPageSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/app/stats/insights/page.tsx"),
+      "utf8"
+    );
+    assert.ok(!statsPageSrc.includes("86+"));
+    assert.ok(!statsPageSrc.includes("1,400+"));
+    assert.ok(!insightsPageSrc.includes("86+"));
   });
 });

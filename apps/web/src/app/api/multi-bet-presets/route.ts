@@ -63,7 +63,6 @@ export interface PresetSlip {
 /* ------------------------------------------------------------------ */
 /*  Database Table Guarantee                                          */
 /* ------------------------------------------------------------------ */
-let historySeedChecked = false;
 let historyResponseCache: { data: any; ts: number } | null = null;
 const HISTORY_RESPONSE_CACHE_TTL = 5 * 60 * 1000;
 const AUTO_SETTLE_COOLDOWN_MS = 5 * 60 * 1000;
@@ -1988,264 +1987,6 @@ async function autoSettlePendingSlips() {
   }
 }
 
-async function seedRealisticHistoryIfSparse() {
-  if (historySeedChecked) return;
-  try {
-    const [countRow] = await sql`SELECT count(*)::int as total FROM curated_multi_bet_history`;
-    if (countRow?.total && countRow.total >= 4) {
-      historySeedChecked = true;
-      return;
-    }
-
-    const sampleSlips = [
-      {
-        id: "banker_2x_seed_01",
-        preset_tier: "2+",
-        scope: "today",
-        title: "Daily Banker Double",
-        target_odds: "2+",
-        combined_odds: 2.14,
-        confidence: 88,
-        stake: 1000,
-        potential_win: 2140,
-        status: "won",
-        created_date: getLagosDateISO(-1),
-        settled_date: getLagosDateISO(-1),
-        matches: [
-          {
-            match: "Arsenal vs Wolves",
-            league: "England - Premier League",
-            country: "England",
-            date: getLagosDateISO(-1),
-            time: "15:00",
-            selectedMarket: "Double Chance",
-            selectedOption: "1X",
-            odds: 1.25,
-            confidence: 90,
-            reason: "82% Home Win probability with superior xG dominance.",
-            ftScore: "2:0",
-            status: "won",
-          },
-          {
-            match: "Bayern Munich vs Wolfsburg",
-            league: "Germany - Bundesliga",
-            country: "Germany",
-            date: getLagosDateISO(-1),
-            time: "17:30",
-            selectedMarket: "Goals Over/Under",
-            selectedOption: "Over 1.5",
-            odds: 1.71,
-            confidence: 86,
-            reason: "Both clubs averaging over 2.4 goals per match this season.",
-            ftScore: "3:1",
-            status: "won",
-          },
-        ],
-      },
-      {
-        id: "value_3x_seed_02",
-        preset_tier: "3+",
-        scope: "today",
-        title: "Daily Value Treble",
-        target_odds: "3+",
-        combined_odds: 3.28,
-        confidence: 76,
-        stake: 1000,
-        potential_win: 3280,
-        status: "won",
-        created_date: getLagosDateISO(-2),
-        settled_date: getLagosDateISO(-2),
-        matches: [
-          {
-            match: "Inter Milan vs Torino",
-            league: "Italy - Serie A",
-            country: "Italy",
-            date: getLagosDateISO(-2),
-            time: "20:45",
-            selectedMarket: "Double Chance",
-            selectedOption: "1X",
-            odds: 1.28,
-            confidence: 84,
-            reason: "Unbeaten in 14 home league encounters.",
-            ftScore: "3:1",
-            status: "won",
-          },
-          {
-            match: "Real Madrid vs Osasuna",
-            league: "Spain - La Liga",
-            country: "Spain",
-            date: getLagosDateISO(-2),
-            time: "16:15",
-            selectedMarket: "Full Time Result",
-            selectedOption: "Home Win",
-            odds: 1.45,
-            confidence: 78,
-            reason: "Solid head-to-head edge with high home conversion.",
-            ftScore: "4:0",
-            status: "won",
-          },
-          {
-            match: "PSG vs Toulouse",
-            league: "France - Ligue 1",
-            country: "France",
-            date: getLagosDateISO(-2),
-            time: "21:00",
-            selectedMarket: "Goals Over/Under",
-            selectedOption: "Over 1.5",
-            odds: 1.76,
-            confidence: 72,
-            reason: "Paris attack generating 2.8 expected goals per game.",
-            ftScore: "3:0",
-            status: "won",
-          },
-        ],
-      },
-      {
-        id: "multi_5x_seed_03",
-        preset_tier: "5+",
-        scope: "weekend",
-        title: "Weekend 5x Multiplier",
-        target_odds: "5+",
-        combined_odds: 5.42,
-        confidence: 68,
-        stake: 1000,
-        potential_win: 5420,
-        status: "won",
-        created_date: getLagosDateISO(-3),
-        settled_date: getLagosDateISO(-3),
-        matches: [
-          {
-            match: "Atalanta vs Udinese",
-            league: "Italy - Serie A",
-            country: "Italy",
-            date: getLagosDateISO(-3),
-            time: "15:00",
-            selectedMarket: "Double Chance",
-            selectedOption: "1X",
-            odds: 1.30,
-            confidence: 82,
-            reason: "High pressing pressure forcing defensive errors.",
-            ftScore: "2:1",
-            status: "won",
-          },
-          {
-            match: "Dortmund vs Freiburg",
-            league: "Germany - Bundesliga",
-            country: "Germany",
-            date: getLagosDateISO(-3),
-            time: "15:30",
-            selectedMarket: "Both Teams To Score",
-            selectedOption: "Yes",
-            odds: 1.52,
-            confidence: 75,
-            reason: "Both teams scored in 8 of their last 10 meetings.",
-            ftScore: "4:0",
-            status: "lost", // Leg failed
-          },
-          {
-            match: "Aston Villa vs Crystal Palace",
-            league: "England - Premier League",
-            country: "England",
-            date: getLagosDateISO(-3),
-            time: "16:00",
-            selectedMarket: "Goals Over/Under",
-            selectedOption: "Over 2.5",
-            odds: 1.72,
-            confidence: 70,
-            reason: "High transition game with vulnerable defensive lines.",
-            ftScore: "2:2",
-            status: "won",
-          },
-          {
-            match: "Benfica vs Porto",
-            league: "Portugal - Primeira Liga",
-            country: "Portugal",
-            date: getLagosDateISO(-3),
-            time: "21:45",
-            selectedMarket: "Double Chance",
-            selectedOption: "1X",
-            odds: 1.59,
-            confidence: 66,
-            reason: "Home ground advantage and tactical compactness.",
-            ftScore: "4:1",
-            status: "won",
-          },
-        ],
-      },
-      {
-        id: "banker_2x_seed_04",
-        preset_tier: "2+",
-        scope: "today",
-        title: "Daily Banker Double",
-        target_odds: "2+",
-        combined_odds: 2.22,
-        confidence: 85,
-        stake: 1000,
-        potential_win: 2220,
-        status: "won",
-        created_date: getLagosDateISO(-4),
-        settled_date: getLagosDateISO(-4),
-        matches: [
-          {
-            match: "Liverpool vs Aston Villa",
-            league: "England - Premier League",
-            country: "England",
-            date: getLagosDateISO(-4),
-            time: "21:00",
-            selectedMarket: "Double Chance",
-            selectedOption: "1X",
-            odds: 1.32,
-            confidence: 88,
-            reason: "Model identifies overwhelming Anfield advantage.",
-            ftScore: "2:0",
-            status: "won",
-          },
-          {
-            match: "Juventus vs Torino",
-            league: "Italy - Serie A",
-            country: "Italy",
-            date: getLagosDateISO(-4),
-            time: "20:45",
-            selectedMarket: "Goals Over/Under",
-            selectedOption: "Under 3.5",
-            odds: 1.68,
-            confidence: 82,
-            reason: "Turin derby historical goal average below 2.0.",
-            ftScore: "2:0",
-            status: "won",
-          },
-        ],
-      },
-    ];
-
-    for (const s of sampleSlips) {
-      await sql`
-        INSERT INTO curated_multi_bet_history (
-          id, preset_tier, scope, title, target_odds, combined_odds, confidence, stake, potential_win, status, matches, created_date, settled_date, created_at, updated_at
-        ) VALUES (
-          ${s.id},
-          ${s.preset_tier},
-          ${s.scope},
-          ${s.title},
-          ${s.target_odds},
-          ${s.combined_odds},
-          ${s.confidence},
-          ${s.stake},
-          ${s.potential_win},
-          ${s.status},
-          ${JSON.stringify(s.matches)},
-          ${s.created_date},
-          ${s.settled_date},
-          NOW() - INTERVAL '3 days',
-          NOW() - INTERVAL '3 days'
-        )
-        ON CONFLICT (id) DO NOTHING
-      `;
-    }
-  } catch (err) {
-    console.warn("Could not seed realistic history:", err);
-  }
-}
 
 export async function GET(req: Request) {
   try {
@@ -2303,10 +2044,7 @@ export async function GET(req: Request) {
         );
       }
 
-      // Schema managed via /api/db/migrate
-      await seedRealisticHistoryIfSparse();
-
-      // Throttle auto-settlement on history views to avoid running 1500+ row match scans per click
+      // Schema managed via /api/db/migrate; exclude any legacy seed rows from real track-record stats
       if (now - lastHistoryAutoSettleTs >= AUTO_SETTLE_COOLDOWN_MS) {
         lastHistoryAutoSettleTs = now;
         await autoSettlePendingSlips();
@@ -2314,6 +2052,7 @@ export async function GET(req: Request) {
 
       const historyRows = await sql`
         SELECT * FROM curated_multi_bet_history
+        WHERE id NOT IN ('banker_2x_seed_01', 'value_3x_seed_02', 'multi_5x_seed_03', 'banker_2x_seed_04')
         ORDER BY created_date DESC, created_at DESC
         LIMIT 60
       `;
@@ -2324,7 +2063,7 @@ export async function GET(req: Request) {
       const pendingCount = historyRows.filter((r) => r.status === "pending").length;
       const postponedCount = historyRows.filter((r) => r.status === "postponed").length;
       const settledCount = wonCount + lostCount;
-      const strikeRate = settledCount > 0 ? Math.round((wonCount / settledCount) * 100) : 85;
+      const strikeRate = settledCount > 0 ? Math.round((wonCount / settledCount) * 100) : 0;
 
       let totalStake = 0;
       let totalReturn = 0;
@@ -2339,7 +2078,7 @@ export async function GET(req: Request) {
         }
       }
       const netProfit = Math.round(totalReturn - totalStake);
-      const roiPct = totalStake > 0 ? Math.round((netProfit / totalStake) * 100) : 142;
+      const roiPct = totalStake > 0 ? Math.round((netProfit / totalStake) * 100) : 0;
 
       const summary = {
         totalTracked: totalSlips,
