@@ -9,6 +9,7 @@ import {
   fairOddsFromChance, 
   formatNaira 
 } from "@/utils/matchUtils";
+import { resolveSlipStake } from "@/utils/slipRules";
 import { useEffect, useMemo, useState, useRef } from "react";
 import {
   Target,
@@ -51,7 +52,7 @@ const cx = (...c) => c.filter(Boolean).join(" ");
 
 function isFinalStatus(status) {
   const s = String(status || "").toLowerCase();
-  return s === "won" || s === "lost" || s === "void";
+  return s === "won" || s === "lost" || s === "void" || s === "postponed";
 }
 
 const DEFAULT_BANKROLL = 10000;
@@ -166,7 +167,7 @@ function computeTicketOddsExcludingVoid(selections = []) {
   let used = 0;
   for (const s of selections) {
     const st = String(s?.status || "pending").toLowerCase();
-    if (st === "void") continue;
+    if (st === "void" || st === "postponed") continue;
     const o = Number(s?.odds);
     if (Number.isFinite(o) && o > 0) {
       product *= o;
@@ -193,10 +194,10 @@ function StatusPill({ status, darkMode }) {
       ? darkMode
         ? "border-red-500/30 bg-red-500/10 text-red-200"
         : "border-red-200 bg-red-50 text-red-700"
-      : s === "void"
+      : s === "void" || s === "postponed"
       ? darkMode
-        ? "border-gray-700 bg-gray-900 text-gray-200"
-        : "border-gray-200 bg-gray-50 text-gray-700"
+        ? "border-slate-600/50 bg-slate-800/80 text-slate-200"
+        : "border-slate-300 bg-slate-100 text-slate-700"
       : darkMode
       ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
       : "border-amber-200 bg-amber-50 text-amber-700";
@@ -399,7 +400,13 @@ export default function PerformanceTracker({ darkMode }) {
       if (Number.isFinite(n) && n > 0) return n;
     }
     const s = Number(t?.stake);
-    return Number.isFinite(s) && s > 0 ? s : null;
+    if (Number.isFinite(s) && s > 0) {
+      if (String(t?.ticket_id || "").startsWith("CURATED-")) {
+        return resolveSlipStake(Number(t?.total_odds || 0), s);
+      }
+      return s;
+    }
+    return null;
   };
 
   const getEffectiveOdds = (t) => {
@@ -748,7 +755,7 @@ export default function PerformanceTracker({ darkMode }) {
   const chartData = useMemo(() => {
     const allTickets = Array.isArray(tickets) ? tickets : [];
     // Only use decided tickets for ROI charting
-    const decided = allTickets.filter(t => t.status === "won" || t.status === "lost" || t.status === "void");
+    const decided = allTickets.filter(t => t.status === "won" || t.status === "lost" || t.status === "void" || t.status === "postponed");
     // Sort ascending by date/time (oldest first)
     const sorted = [...decided].sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
     
@@ -828,7 +835,7 @@ export default function PerformanceTracker({ darkMode }) {
           m.lost += 1;
           if (Number.isFinite(stake)) m.stake += stake;
         }
-        if (status === "void") m.void += 1;
+        if (status === "void" || status === "postponed") m.void += 1;
       });
     });
 
@@ -1210,8 +1217,8 @@ export default function PerformanceTracker({ darkMode }) {
               performance patterns.
             </p>
             <p>
-              If a final score is still unavailable after the configured result
-              cutoff, the affected selection can be marked <b>VOID</b>.
+              If a final score is still unavailable 48 hours after scheduled kickoff,
+              the affected selection is automatically declared <b>POSTPONED</b> (1.00x).
             </p>
           </div>
         </Card>

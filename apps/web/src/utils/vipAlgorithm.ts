@@ -171,14 +171,14 @@ function getBestEVOption(options: any[]): any | null {
     // Expected value: positive means value bet
     const ev = ourProb * odds - 1;
 
-    // Composite score — EV and edge weighted heavily to find bookie mistakes
-    const evScore = 0.40 * ourProb + 0.35 * Math.max(edge, -0.5) + 0.25 * Math.max(ev, -1);
+    // Composite score — balances win probability floor with genuine positive EV
+    const evScore = 0.48 * ourProb + 0.30 * Math.max(edge, -0.5) + 0.22 * Math.max(ev, -1);
 
     return { ...o, edge, ev, evScore, impliedProb };
   });
 
-  // ── PASS 1: Positive EV picks ──────────────────────────────────────────────
-  const evPicks = scored.filter((o) => o.ev > 0 && o.p >= 0.58);
+  // ── PASS 1: Positive EV picks with firmer probability floor ────────────────
+  const evPicks = scored.filter((o) => o.ev > 0 && o.p >= 0.62 && (o.odds <= 2.15 || o.p >= 0.68));
   if (evPicks.length > 0) {
     evPicks.sort((a, b) => b.evScore - a.evScore);
     return evPicks[0];

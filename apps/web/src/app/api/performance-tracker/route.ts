@@ -8,9 +8,11 @@ import {
   createScoreLookupIndex,
   evaluateMarketOutcome,
   findScoreInIndex,
+  isMatchOverduePostponed,
   MISSED_RESULTS_CSV_URL,
   parseFtScore as parseSharedFtScore,
   parseQuotedCSV,
+  resolveSlipStake,
   toSafeDateISO as toSharedDateISO,
 } from "@/lib/settlement";
 
@@ -127,24 +129,24 @@ function getTicketCodeFromRow(row) {
   return "";
 }
 
-/** allow void */
+/** allow void / postponed */
 function normalizeResult(r) {
   const v = String(r || "")
     .toLowerCase()
     .trim();
-  if (v === "won" || v === "lost" || v === "pending" || v === "void") return v;
+  if (v === "won" || v === "lost" || v === "pending" || v === "void" || v === "postponed") return v;
   return "pending";
 }
 
 /**
  * Ticket status logic:
  * - any LOST => ticket LOST
- * - else if all are WON or VOID => ticket WON
+ * - else if all are WON / VOID / POSTPONED => ticket WON (if >=1 WON), else POSTPONED/VOID
  * - else => PENDING
  */
 function normalizeStatus(s) {
   const v = String(s || "").toLowerCase();
-  if (v === "won" || v === "lost" || v === "void") return v;
+  if (v === "won" || v === "lost" || v === "void" || v === "postponed") return v;
   return "pending";
 }
 
@@ -155,13 +157,13 @@ function computeTicketStatus(matches = []) {
 
   if (statuses.includes("lost")) return "lost";
 
-  // If everything decided (won/void only)
-  const allDecided = statuses.every((x) => x === "won" || x === "void");
+  // If everything decided (won/void/postponed only)
+  const allDecided = statuses.every((x) => x === "won" || x === "void" || x === "postponed");
   if (!allDecided) return "pending";
 
-  // If all void => void; else won
   const anyWon = statuses.some((x) => x === "won");
-  return anyWon ? "won" : "void";
+  if (anyWon) return "won";
+  return statuses.some((x) => x === "postponed") ? "postponed" : "void";
 }
 function computeTicketOddsExcludingVoid(selections = []) {
   let product = 1;
@@ -169,7 +171,7 @@ function computeTicketOddsExcludingVoid(selections = []) {
 
   for (const s of selections) {
     const st = String(s?.status || "pending").toLowerCase();
-    if (st === "void") continue; // ✅ exclude void
+    if (st === "void" || st === "postponed") continue; // ✅ exclude void / postponed (1.00x)
 
     const o = Number(s?.odds);
     if (Number.isFinite(o) && o > 0) {
@@ -197,15 +199,23 @@ function buildTicketDTO(ticketCode, rows) {
   }));
 
   const anyRow = rows[0] || {};
-  const stake = anyRow.ticket_stake ?? null;
+  const hasExcludedLeg = selections.some((s) => {
+    const st = String(s?.status || "").toLowerCase();
+    return st === "void" || st === "postponed";
+  });
   const autoOdds = computeTicketOddsExcludingVoid(selections);
 
-  const totalOdds =
-    anyRow.ticket_total_odds ?? // manual override still allowed
-    autoOdds ?? // ✅ auto-calc excluding VOID
-    anyRow.total_odds ??
-    anyRow.potential_payout ??
-    null;
+  const totalOdds = hasExcludedLeg
+    ? autoOdds ?? anyRow.ticket_total_odds ?? null
+    : anyRow.ticket_total_odds ??
+      autoOdds ??
+      anyRow.total_odds ??
+      anyRow.potential_payout ??
+      null;
+
+  const stake = anyRow.ticket_stake != null
+    ? resolveSlipStake(Number(totalOdds || 0), anyRow.ticket_stake)
+    : null;
 
   const isShared = Boolean(anyRow.ticket_is_shared);
 
@@ -398,35 +408,57 @@ async function syncTicketSelectionsFromSheet(userId) {
 }
 
 async function voidOverdueSelections(userId) {
-  // Mark as VOID if:
-  // - still pending
-  // - match_date is yesterday or earlier
-  // - and current time in RESULTS_TZ is >= (match_date + 1 day at cutoff hour)
-  //
-  // We do this in SQL using timezone conversion.
-  const cutoffHour = Math.max(0, Math.min(23, RESULTS_VOID_CUTOFF_HOUR));
+  // Any match without an official outcome after 48 hours past scheduled kickoff is declared "postponed".
+  const pendingRows = await sql`
+    SELECT id, match_name, match_date
+    FROM user_performance_tracking
+    WHERE user_id = ${userId}
+      AND ticket_code IS NOT NULL
+      AND (status IS NULL OR LOWER(status) = 'pending')
+      AND (actual_result IS NULL OR actual_result = '')
+      AND match_date IS NOT NULL
+  `;
+  if (!pendingRows || pendingRows.length === 0) return { voided: 0 };
+
+  const matchTimesMap = new Map();
+  try {
+    const datesNeeded = Array.from(
+      new Set(pendingRows.map((r) => toSharedDateISO(r.match_date)).filter(Boolean))
+    );
+    if (datesNeeded.length > 0) {
+      const cached = await sql`
+        SELECT match_date, home_team, away_team, raw_data->>'time' AS match_time
+        FROM matches_cache
+        WHERE match_date = ANY(${datesNeeded})
+      `;
+      for (const c of cached || []) {
+        const dISO = toSharedDateISO(c.match_date);
+        const key = `${dISO}|${String(c.home_team || "").toLowerCase().trim()} - ${String(c.away_team || "").toLowerCase().trim()}`;
+        if (c.match_time) matchTimesMap.set(key, c.match_time);
+      }
+    }
+  } catch {
+    // ignore time lookup failure; isMatchOverduePostponed defaults safely to 23:59 WAT
+  }
+
+  const overdueIds = [];
+  for (const row of pendingRows) {
+    const dISO = toSharedDateISO(row.match_date);
+    if (!dISO) continue;
+    const normKey = `${dISO}|${String(row.match_name || "").toLowerCase().replace(/\s+vs\s+/i, " - ").trim()}`;
+    const kickoffTime = matchTimesMap.get(normKey) || null;
+    if (isMatchOverduePostponed(dISO, kickoffTime, 48)) {
+      overdueIds.push(row.id);
+    }
+  }
+
+  if (overdueIds.length === 0) return { voided: 0 };
 
   const res = await sql`
-    WITH now_tz AS (
-      SELECT (NOW() AT TIME ZONE ${RESULTS_TZ}) AS now_local
-    ),
-    cutoff AS (
-      SELECT
-        u.id,
-        u.match_date,
-        (u.match_date::timestamp + INTERVAL '1 day' + (${cutoffHour} || ' hours')::interval) AS cutoff_ts
-      FROM user_performance_tracking u
-      WHERE u.user_id = ${userId}
-        AND u.ticket_code IS NOT NULL
-        AND (u.status IS NULL OR LOWER(u.status) = 'pending')
-        AND (u.actual_result IS NULL OR u.actual_result = '')
-    )
-    UPDATE user_performance_tracking u
-    SET status = 'void', updated_at = NOW()
-    FROM cutoff c, now_tz n
-    WHERE u.id = c.id
-      AND n.now_local >= c.cutoff_ts
-    RETURNING u.id
+    UPDATE user_performance_tracking
+    SET status = 'postponed', updated_at = NOW()
+    WHERE id = ANY(${overdueIds})
+    RETURNING id
   `;
 
   return { voided: Array.isArray(res) ? res.length : 0 };
@@ -487,9 +519,10 @@ export async function GET(req) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // Before serving normal dashboard, do a lightweight sync for this user
+    // Before serving normal dashboard, do a lightweight sync + 48h postponed check for this user
     if (userId) {
       await syncTicketSelectionsFromSheet(userId);
+      await voidOverdueSelections(userId);
     }
 
     // If user is logged in: fetch user's rows
@@ -790,11 +823,11 @@ export async function POST(req) {
         WHERE id = ${row.id}
       `;
           voided++;
-        } else {
-          // no score by cutoff => void
+        } else if (isMatchOverduePostponed(targetDateISO, null, 48)) {
+          // no score after 48h => postponed
           await sql`
         UPDATE user_performance_tracking
-        SET status = 'void',
+        SET status = 'postponed',
             actual_result = NULL,
             updated_at = NOW()
         WHERE id = ${row.id}

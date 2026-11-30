@@ -448,15 +448,23 @@ export function getRecommendedMarket(match: any) {
   const bttsYesSupport = (bttsProfile >= 56 ? 4 : 0) + (totalAvg >= 2.55 ? 4 : 0) + (h2hGG >= 55 ? 3 : 0) + (failRate <= 20 ? 3 : 0);
 
   // Strict Empirical Defensive Gates for Under markets
-  const hasCSDefense = cleanSheetRate >= 30 || hcs >= 40 || acs >= 40;
-  const hasFTSSupport = failRate >= 25 || hfts >= 35 || afts >= 35;
-  const isAvgGoalsLow = totalAvg === 0 || totalAvg <= 2.25;
+  const hasCSDefense = cleanSheetRate >= 32 || hcs >= 42 || acs >= 42;
+  const hasFTSSupport = failRate >= 28 || hfts >= 38 || afts >= 38;
+  const isAvgGoalsLow = totalAvg > 0 && totalAvg <= 2.15;
   const isPredLowScore = !predicted || predicted.total <= 2;
-  const isUnder25Permitted = un25 >= 60 && hasCSDefense && hasFTSSupport && isAvgGoalsLow && isPredLowScore && !(hOv2 >= 50 && aOv2 >= 50);
-  const under25Penalty = (!isUnder25Permitted ? 40 : 0) + (overProfile >= 50 ? 15 : 0) + (totalAvg >= 2.4 ? 20 : 0);
+  const isUnder25Permitted = un25 >= 64 && hasCSDefense && hasFTSSupport && isAvgGoalsLow && isPredLowScore && !(hOv2 >= 45 && aOv2 >= 45);
+  const under25Penalty = (!isUnder25Permitted ? 45 : 0) + (overProfile >= 48 ? 16 : 0) + (totalAvg >= 2.3 ? 22 : 0);
 
-  const isUnder35Permitted = (un25 >= 50 || cleanSheetRate >= 20 || failRate >= 20) && (totalAvg === 0 || totalAvg <= 2.65) && (!predicted || predicted.total <= 3) && !(hOv2 >= 65 && aOv2 >= 65);
-  const under35Penalty = (!isUnder35Permitted ? 35 : 0) + (overProfile >= 65 ? 15 : 0);
+  const isUnder35Permitted =
+    un25 >= 55 &&
+    (cleanSheetRate >= 30 || failRate >= 30) &&
+    totalAvg > 0 &&
+    totalAvg <= 2.25 &&
+    (!predicted || predicted.total <= 2) &&
+    hOv2 <= 50 &&
+    aOv2 <= 50 &&
+    !(h2hOV >= 60);
+  const under35Penalty = (!isUnder35Permitted ? 42 : 0) + (overProfile >= 58 ? 18 : 0);
 
   const candidates = [
     // Straight 1X2 — only recommended for dominant favorites (66%+ win probability or huge tier/form mismatch)

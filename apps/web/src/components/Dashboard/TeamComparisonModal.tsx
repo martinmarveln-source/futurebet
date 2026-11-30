@@ -2557,6 +2557,10 @@ export default function TeamComparisonModal({
     return { country: rawCountry, league: rawLeague };
   }, [match.country, match.league]);
 
+  const [tab, setTab] = React.useState("overview");
+  const [showGuide, setShowGuide] = React.useState(false);
+  const [leagueTable, setLeagueTable] = React.useState([]);
+
   const { homePos, awayPos } = React.useMemo(() => {
     const cleanPos = (val) => {
       const s = String(val ?? "").replace(/[^0-9]/g, "").trim();
@@ -2633,10 +2637,7 @@ export default function TeamComparisonModal({
       .catch(() => setLeagueTable([]));
   }, [country, league]);
 
-  // ✅ Tabs
-  const [tab, setTab] = React.useState("overview");
-  const [showGuide, setShowGuide] = React.useState(false);
-  const [leagueTable, setLeagueTable] = React.useState([]);
+  // Tabs, guide & table state initialized above homePos/awayPos useMemo to prevent TDZ errors
 
   const handleCopyTable = React.useCallback(() => {
     if (!leagueTable || !leagueTable.length) return;

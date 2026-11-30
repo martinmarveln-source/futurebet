@@ -8,10 +8,14 @@ import {
   createScoreLookupIndex,
   evaluateMarketOutcome as evaluateLegOutcome,
   findScoreInIndex,
+  getTieredStakeForOdds,
+  isMatchOverduePostponed,
   MISSED_RESULTS_CSV_URL,
   normMatchName,
   parseFtScore,
+  parseMatchKickoffMs,
   parseQuotedCSV,
+  resolveSlipStake,
   toSafeDateISO,
 } from "@/lib/settlement";
 
@@ -27,10 +31,11 @@ export interface PresetLeg {
   confidence: number;
   reason: string;
   ftScore?: string | null;
-  status?: "pending" | "won" | "lost";
+  status?: "pending" | "won" | "lost" | "postponed";
   hasBookieOdds?: boolean;
   leagueTier?: number;
   qualityScore?: number;
+  consensusCount?: number;
 }
 
 export interface PresetSlip {
@@ -48,7 +53,7 @@ export interface PresetSlip {
   stake?: number;
   potentialWin?: number;
   resetInfo?: string;
-  status?: "pending" | "won" | "lost";
+  status?: "pending" | "won" | "lost" | "postponed";
   isOddsFree?: boolean;
   matches: PresetLeg[];
 }
@@ -291,6 +296,21 @@ function isMatchFinished(dateStr: string, timeStr?: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isMatchEligibleForNewSlip(m: any): boolean {
+  const existingScore = parseFtScore(
+    m?.ftScore ?? m?.ft_score ?? m?.raw_data?.ftScore ?? m?.raw_data?.ft_score
+  );
+  if (existingScore) return false;
+  const dateStr = toSafeDateISO(m?.date || m?.dateRaw || "");
+  if (!dateStr) return false;
+  const koMs = parseMatchKickoffMs(dateStr, m?.time);
+  if (koMs !== null) {
+    // Allow pre-kickoff matches cleanly (plus a 10-minute pre-match buffer)
+    return Date.now() < koMs + 10 * 60 * 1000;
+  }
+  return !isMatchFinished(dateStr, m?.time);
 }
 
 /* ------------------------------------------------------------------ */
@@ -597,11 +617,12 @@ function poissonPmf(k: number, lambda: number): number {
 }
 
 function computePoissonMetrics(m: any) {
-  const hgs = toNum(m.hgs);
-  const hgc = toNum(m.hgc);
-  const ags = toNum(m.ags);
-  const agc = toNum(m.agc);
-  const avg = toNum(m.avg);
+  const md = m?.raw_data && typeof m.raw_data === "object" ? { ...m.raw_data, ...m } : m;
+  const hgs = toNum(md.hgs);
+  const hgc = toNum(md.hgc);
+  const ags = toNum(md.ags);
+  const agc = toNum(md.agc);
+  const avg = toNum(md.avg);
 
   let lambdaH = hgs > 0 && agc > 0 ? (hgs + agc) / 2 : hgs || agc || (avg > 0 ? avg * 0.54 : 1.35);
   let lambdaA = ags > 0 && hgc > 0 ? (ags + hgc) / 2 : ags || hgc || (avg > 0 ? avg * 0.46 : 1.10);
@@ -609,6 +630,9 @@ function computePoissonMetrics(m: any) {
   lambdaA = Math.max(0.20, Math.min(3.5, lambdaA));
   const lambdaTotal = lambdaH + lambdaA;
 
+  let pHome = 0;
+  let pDraw = 0;
+  let pAway = 0;
   let pOver15 = 0;
   let pOver25 = 0;
   let pUnder35 = 0;
@@ -625,6 +649,9 @@ function computePoissonMetrics(m: any) {
     for (let ag = 0; ag <= 6; ag++) {
       const p = ph * poissonPmf(ag, lambdaA);
       const tot = hg + ag;
+      if (hg > ag) pHome += p;
+      else if (hg === ag) pDraw += p;
+      else pAway += p;
       if (tot >= 2) pOver15 += p;
       if (tot >= 3) pOver25 += p;
       if (tot <= 3) pUnder35 += p;
@@ -644,6 +671,12 @@ function computePoissonMetrics(m: any) {
     lambdaH,
     lambdaA,
     lambdaTotal,
+    pHome: pHome * 100,
+    pDraw: pDraw * 100,
+    pAway: pAway * 100,
+    p1X: (pHome + pDraw) * 100,
+    pX2: (pDraw + pAway) * 100,
+    p12: (pHome + pAway) * 100,
     pOver15: pOver15 * 100,
     pOver25: pOver25 * 100,
     pUnder35: pUnder35 * 100,
@@ -669,62 +702,83 @@ function extractEligibleMarkets(
   odds: number;
   confidence: number;
   qualityScore: number;
+  consensusCount: number;
   leagueTier: 1 | 2 | 3 | 4;
   hasBookieOdds: boolean;
   risk: "safe" | "medium" | "aggressive";
   reason: string;
 }> {
   const ignoreOdds = Boolean(options?.ignoreOddsAvailability);
+  const md = m?.raw_data && typeof m.raw_data === "object" ? { ...m.raw_data, ...m } : m;
   const candidates: Array<{
     market: string;
     option: string;
     odds: number;
     confidence: number;
     qualityScore: number;
+    consensusCount: number;
     leagueTier: 1 | 2 | 3 | 4;
     hasBookieOdds: boolean;
     risk: "safe" | "medium" | "aggressive";
     reason: string;
   }> = [];
 
-  const country = String(m.country || m.Country || "");
-  const league = String(m.fullLeague || m.league || "");
+  const country = String(md.country || md.Country || "");
+  const league = String(md.fullLeague || md.league || "");
   const prestige = getLeaguePrestigeInfo(country, league);
-  const standings = analyzeStandingsAndMotivation(m);
-  const recent = analyzeRecentMatches(m);
-  const h2h = analyzeH2HProfile(m);
-  const poisson = computePoissonMetrics(m);
+  const standings = analyzeStandingsAndMotivation(md);
+  const recent = analyzeRecentMatches(md);
+  const h2h = analyzeH2HProfile(md);
+  const poisson = computePoissonMetrics(md);
 
-  const hWin = toNum(m.homeWin);
-  const aWin = toNum(m.awayWin);
-  const draw = toNum(m.draw);
-  const hOdds = toNum(m.homeOdds);
-  const aOdds = toNum(m.awayOdds);
-  const dc1X = toNum(m.dc1X);
-  const dcX2 = toNum(m.dcX2);
-  const dc12 = toNum(m.dc12);
-  const o15Odds = toNum(m.o15Odds);
-  const o25Odds = toNum(m.o25Odds);
-  const u25Odds = toNum(m.u25Odds);
-  const u35Odds = toNum(m.u35Odds);
-  const bttsYesOdds = toNum(m.bttsYesOdds);
-  const hppg = toNum(m.hppg);
-  const appg = toNum(m.appg);
-  const un25 = toNum(m.un25);
-  const ov25 = toNum(m.ov25);
-  const hcs = toNum(m.hcs);
-  const acs = toNum(m.acs);
-  const hfts = toNum(m.hfts ?? m.hFailedToScore);
-  const afts = toNum(m.afts ?? m.aFailedToScore);
-  const avgGoals = toNum(m.avg) || poisson.lambdaTotal;
-  const h2hUN = toNum(m.h2hUN ?? m.H2H_UN);
-  const hOv2 = toNum(m.hOv2);
-  const aOv2 = toNum(m.aOv2);
+  const hWin = toNum(md.homeWin ?? md.home_win);
+  const aWin = toNum(md.awayWin ?? md.away_win);
+  const draw = toNum(md.draw ?? md.draw_prob);
+  const hOdds = toNum(md.homeOdds ?? md.home_odds);
+  const aOdds = toNum(md.awayOdds ?? md.away_odds);
+  const dc1X = toNum(md.dc1X);
+  const dcX2 = toNum(md.dcX2);
+  const dc12 = toNum(md.dc12);
+  const o15Odds = toNum(md.o15Odds ?? md.o15_odds);
+  const o25Odds = toNum(md.o25Odds ?? md.o25_odds);
+  const u25Odds = toNum(md.u25Odds ?? md.u25_odds);
+  const u35Odds = toNum(md.u35Odds ?? md.u35_odds);
+  const bttsYesOdds = toNum(md.bttsYesOdds ?? md.btts_yes_odds);
+  const hppg = toNum(md.hppg);
+  const appg = toNum(md.appg);
+  const un25 = toNum(md.un25);
+  const ov25 = toNum(md.ov25);
+  const hgs = toNum(md.hgs);
+  const hgc = toNum(md.hgc);
+  const ags = toNum(md.ags);
+  const agc = toNum(md.agc);
+  const hcs = toNum(md.hcs);
+  const acs = toNum(md.acs);
+  const hfts = toNum(md.hfts ?? md.hFailedToScore);
+  const afts = toNum(md.afts ?? md.aFailedToScore);
+  const avgGoals = toNum(md.avg) || poisson.lambdaTotal;
+  const h2hUN = toNum(md.h2hUN ?? md.H2H_UN);
+  const hOv2 = toNum(md.hOv2);
+  const aOv2 = toNum(md.aOv2);
+  const hBtts = toNum(md.hBtts);
+  const aBtts = toNum(md.aBtts);
   const cleanSheetAvg = (hcs + acs) / 2;
   const ftsAvg = (hfts + afts) / 2;
-  const parsedScore = parseFtScore(m.cScore || m.predictedScore);
-  const modelRating = toNum(m.rating, 50);
-  const outlier = analyzeMatchOutliers(m);
+  const parsedScore = parseFtScore(md.cScore || md.predictedScore);
+  const modelRating = toNum(md.rating, 50);
+  const outlier = analyzeMatchOutliers(md);
+
+  // Scoreline probability matrix features
+  const drawScoreSum = toNum(md.score00) + toNum(md.score11) + toNum(md.score22);
+  const under25ScoreSum =
+    toNum(md.score00) + toNum(md.score10) + toNum(md.score01) +
+    toNum(md.score20) + toNum(md.score02) + toNum(md.score11);
+  const isDrawRisk =
+    draw >= 28 ||
+    drawScoreSum >= 24 ||
+    (parsedScore !== null && parsedScore.hg === parsedScore.ag);
+
+  const countTrue = (checks: boolean[]) => checks.filter(Boolean).length;
 
   const contextTag = [
     standings.note,
@@ -739,6 +793,7 @@ function extractEligibleMarkets(
     bookieOdds: number;
     fairOdds: number;
     confidence: number;
+    consensusCount: number;
     contextBonus?: number;
     risk: "safe" | "medium" | "aggressive";
     reason: string;
@@ -747,151 +802,295 @@ function extractEligibleMarkets(
     if (!ignoreOdds && c.fairOdds <= 1.05 && !hasBookieOdds) return;
     const finalOdds = hasBookieOdds ? Number(c.bookieOdds.toFixed(2)) : (ignoreOdds ? 0 : Number(c.fairOdds.toFixed(2)));
     const oAdj = outlier.getMarketAdjustment(c.market, c.option);
-    const conf = Math.round(Math.max(40, Math.min(96, c.confidence + oAdj.probDelta * 0.6)));
-    const ratingAdj = (modelRating - 50) * 0.12 + outlier.ratingBoost * 0.4;
-    const trapPenalty = oAdj.isTrap ? -7 : 0;
-    const qualityScore = conf + prestige.bonus + ratingAdj + (c.contextBonus || 0) + oAdj.scoreDelta + trapPenalty;
+    if (oAdj.isTrap && !ignoreOdds) return;
+
+    const conf = Math.round(Math.max(42, Math.min(96, c.confidence + oAdj.probDelta * 0.55)));
+    const ratingAdj = (modelRating - 50) * 0.14 + outlier.ratingBoost * 0.5;
+    const trapPenalty = oAdj.isTrap ? -18 : outlier.isVolatileOutlier && (c.market === "1X2" || c.market === "Combo") ? -10 : 0;
+
+    // Bookmaker verification, EV edge & variance control
+    const bookieBonus = !ignoreOdds ? (hasBookieOdds ? 10 : -16) : (hasBookieOdds ? 4 : 0);
+    let evBonus = 0;
+    let variancePenalty = c.risk === "aggressive" ? 7 : c.risk === "medium" ? 2 : -4;
+    if (finalOdds > 1.08) {
+      const evEdge = conf - 100 / finalOdds;
+      if (evEdge > 0 && evEdge <= 18) evBonus = evEdge * 0.45;
+      else if (evEdge > 18 && finalOdds >= 2.0) variancePenalty += 8; // guard against model overreach vs bookmaker price
+      else if (evEdge < -8) evBonus = evEdge * 0.7;
+      if (finalOdds >= 1.90) variancePenalty += (finalOdds - 1.75) * 14;
+      else if (finalOdds >= 1.65) variancePenalty += (finalOdds - 1.55) * 6;
+    }
+
+    const consensusBonus = c.consensusCount * 4.2;
+    const qualityScore =
+      conf +
+      prestige.bonus +
+      ratingAdj +
+      (c.contextBonus || 0) +
+      oAdj.scoreDelta +
+      consensusBonus +
+      bookieBonus +
+      evBonus -
+      variancePenalty +
+      trapPenalty;
+
     candidates.push({
       market: c.market,
       option: c.option,
       odds: finalOdds,
       confidence: conf,
       qualityScore,
+      consensusCount: c.consensusCount,
       leagueTier: prestige.tier,
       hasBookieOdds,
       risk: c.risk,
-      reason: contextTag ? `${c.reason} (${contextTag})` : c.reason,
+      reason: contextTag ? `${c.reason} • ${c.consensusCount} signals (${contextTag})` : `${c.reason} • ${c.consensusCount} signals`,
     });
   };
 
   // Helper context adjustments for Home / Away outcomes
-  const homeFormBoost = recent.homeIsSlumping ? -10 : recent.homeIsHot ? 5 : (recent.recentDelta >= 0.7 ? 3 : 0);
-  const awayFormBoost = recent.awayIsSlumping ? -10 : recent.awayIsHot ? 5 : (recent.recentDelta <= -0.7 ? 3 : 0);
-  const h2hHomeBoost = h2h.hasH2H ? (h2h.homeUnbeatenRate >= 75 ? 4 : h2h.awayWinRate >= 65 ? -6 : 0) : 0;
-  const h2hAwayBoost = h2h.hasH2H ? (h2h.awayUnbeatenRate >= 75 ? 4 : h2h.homeWinRate >= 65 ? -6 : 0) : 0;
-  const h2hGoalBoost = h2h.hasH2H ? (h2h.ov25Rate >= 65 || h2h.recentAvgGoals >= 2.8 ? 4 : h2h.un25Rate >= 65 ? -5 : 0) : 0;
+  const homeFormBoost = recent.homeIsSlumping ? -12 : recent.homeIsHot ? 5 : (recent.recentDelta >= 0.7 ? 3 : 0);
+  const awayFormBoost = recent.awayIsSlumping ? -12 : recent.awayIsHot ? 5 : (recent.recentDelta <= -0.7 ? 3 : 0);
+  const h2hHomeBoost = h2h.hasH2H ? (h2h.homeUnbeatenRate >= 75 ? 4 : h2h.awayWinRate >= 60 ? -8 : 0) : 0;
+  const h2hAwayBoost = h2h.hasH2H ? (h2h.awayUnbeatenRate >= 75 ? 4 : h2h.homeWinRate >= 60 ? -8 : 0) : 0;
+  const h2hGoalBoost = h2h.hasH2H ? (h2h.ov25Rate >= 65 || h2h.recentAvgGoals >= 2.8 ? 4 : h2h.un25Rate >= 65 ? -6 : 0) : 0;
 
-  // 1. Double Chance 1X (Home Fortress + Table + Recent Form + H2H)
+  // 1. Double Chance 1X (Home Fortress + Poisson + Table + Form + H2H Consensus)
   const raw1XProb = hWin + draw;
-  const fair1XOdds = raw1XProb > 0 ? Number((1 / ((raw1XProb / 100) * 1.08)).toFixed(2)) : 1.30;
+  const blended1X = poisson.p1X > 0 ? raw1XProb * 0.68 + poisson.p1X * 0.32 : raw1XProb;
+  const fair1XOdds = blended1X > 0 ? Number((1 / ((blended1X / 100) * 1.07)).toFixed(2)) : 1.28;
   const eff1XOdds = dc1X >= 1.15 ? dc1X : fair1XOdds;
-  const ok1XOdds = ignoreOdds || (eff1XOdds >= 1.15 && eff1XOdds <= 1.55);
-  if (ok1XOdds && raw1XProb >= 65 && !recent.homeIsSlumping && standings.awayEdge < 6) {
-    const isFortress = hppg >= 1.65 || hWin >= 48 || standings.homeEdge >= 4;
-    const adjConf = raw1XProb + (isFortress ? 3 : 0) + standings.homeEdge * 0.5 + homeFormBoost * 0.5 + h2hHomeBoost * 0.5;
+  const ok1XOdds = ignoreOdds || (eff1XOdds >= 1.14 && eff1XOdds <= 1.55);
+  const canDo1X =
+    ok1XOdds &&
+    raw1XProb >= 72 &&
+    poisson.p1X >= 68 &&
+    !recent.homeIsSlumping &&
+    standings.awayEdge < 4 &&
+    (hppg >= 1.25 || hWin >= 42) &&
+    (!recent.hasRecent || recent.away.ppg - recent.home.ppg <= 0.9);
+  if (canDo1X) {
+    const isFortress = hppg >= 1.65 || hWin >= 52 || standings.homeEdge >= 4;
+    const consensus1X = countTrue([
+      raw1XProb >= 75,
+      poisson.p1X >= 72,
+      hppg >= 1.50 && (appg === 0 || hppg >= appg + 0.2),
+      recent.hasRecent && !recent.homeIsSlumping && recent.recentDelta >= 0,
+      standings.homeEdge >= 3,
+      h2h.hasH2H && h2h.homeUnbeatenRate >= 70,
+    ]);
+    const adjConf = blended1X + (isFortress ? 3 : 0) + standings.homeEdge * 0.45 + homeFormBoost * 0.45 + h2hHomeBoost * 0.45;
     pushCandidate({
       market: "Double Chance",
       option: "1X",
       bookieOdds: dc1X,
       fairOdds: fair1XOdds,
-      confidence: Math.min(92, adjConf),
+      confidence: Math.min(93, adjConf),
+      consensusCount: consensus1X,
       contextBonus: standings.homeEdge + homeFormBoost + h2hHomeBoost,
-      risk: "safe",
-      reason: isFortress ? `Home fortress (${hppg.toFixed(2)} PPG) & ${Math.round(raw1XProb)}% 1X probability` : `Solid 1X cushion (${Math.round(raw1XProb)}%)`,
+      risk: consensus1X >= 2 ? "safe" : "medium",
+      reason: isFortress ? `Home fortress (${hppg.toFixed(2)} PPG) & ${Math.round(blended1X)}% 1X consensus` : `Strong 1X cushion (${Math.round(blended1X)}%)`,
     });
   }
 
   // 2. Double Chance X2 (Strict Away Gate - Weed out Home Fortress traps)
   const rawX2Prob = aWin + draw;
-  const fairX2Odds = rawX2Prob > 0 ? Number((1 / ((rawX2Prob / 100) * 1.08)).toFixed(2)) : 1.32;
+  const blendedX2 = poisson.pX2 > 0 ? rawX2Prob * 0.68 + poisson.pX2 * 0.32 : rawX2Prob;
+  const fairX2Odds = blendedX2 > 0 ? Number((1 / ((blendedX2 / 100) * 1.07)).toFixed(2)) : 1.32;
   const effX2Odds = dcX2 >= 1.15 ? dcX2 : fairX2Odds;
   const isHomeStrong = hppg >= 1.35 || hWin >= 35 || recent.homeIsHot || standings.homeEdge >= 4;
-  const isAwaySuperior = (appg >= 1.50 && (appg - hppg) >= 0.25 && aWin >= 40) || standings.awayEdge >= 6;
+  const isAwaySuperior = (appg >= 1.55 && (appg - hppg) >= 0.30 && aWin >= 42) || standings.awayEdge >= 6;
   const okX2Odds = ignoreOdds || (effX2Odds >= 1.15 && effX2Odds <= 1.55);
-  if (!isHomeStrong && isAwaySuperior && !recent.awayIsSlumping && okX2Odds && rawX2Prob >= 68) {
-    const adjConf = rawX2Prob + standings.awayEdge * 0.5 + awayFormBoost * 0.5 + h2hAwayBoost * 0.5;
+  if (!isHomeStrong && isAwaySuperior && !recent.awayIsSlumping && standings.homeEdge < 3 && okX2Odds && rawX2Prob >= 72 && poisson.pX2 >= 68) {
+    const consensusX2 = countTrue([
+      rawX2Prob >= 74,
+      poisson.pX2 >= 72,
+      appg >= 1.65 && appg - hppg >= 0.40,
+      recent.hasRecent && !recent.awayIsSlumping && recent.recentDelta <= 0,
+      standings.awayEdge >= 4,
+      h2h.hasH2H && h2h.awayUnbeatenRate >= 70,
+    ]);
+    const adjConf = blendedX2 + standings.awayEdge * 0.45 + awayFormBoost * 0.45 + h2hAwayBoost * 0.45;
     pushCandidate({
       market: "Double Chance",
       option: "X2",
       bookieOdds: dcX2,
       fairOdds: fairX2Odds,
-      confidence: Math.min(89, adjConf),
+      confidence: Math.min(90, adjConf),
+      consensusCount: consensusX2,
       contextBonus: standings.awayEdge + awayFormBoost + h2hAwayBoost,
-      risk: "safe",
-      reason: `Away dominance (${appg.toFixed(2)} vs ${hppg.toFixed(2)} PPG) & ${Math.round(rawX2Prob)}% X2 projection`,
+      risk: consensusX2 >= 2 ? "safe" : "medium",
+      reason: `Away superiority (${appg.toFixed(2)} vs ${hppg.toFixed(2)} PPG) & ${Math.round(blendedX2)}% X2 consensus`,
     });
   }
 
-  // 3. Double Chance 12 (Low Draw Risk)
+  // 3. Double Chance 12 (Strict Low-Draw Gate)
   const fair12Odds = draw > 0 ? Number((1 / (((100 - draw) / 100) * 1.08)).toFixed(2)) : 1.28;
   const eff12Odds = dc12 >= 1.18 ? dc12 : fair12Odds;
-  if (draw > 0 && draw <= 22 && (hWin >= 42 || aWin >= 42) && (ignoreOdds || (eff12Odds >= 1.18 && eff12Odds <= 1.45))) {
+  const recentDrawLight = !recent.hasRecent || (recent.home.draws <= 1 && recent.away.draws <= 1);
+  if (
+    draw > 0 &&
+    draw <= 20 &&
+    poisson.p12 >= 76 &&
+    drawScoreSum < 26 &&
+    recentDrawLight &&
+    (hWin >= 44 || aWin >= 44) &&
+    (ignoreOdds || (eff12Odds >= 1.18 && eff12Odds <= 1.45))
+  ) {
+    const consensus12 = countTrue([
+      draw <= 19,
+      poisson.p12 >= 78,
+      Math.abs(hppg - appg) >= 0.55,
+      recentDrawLight && recent.hasRecent,
+      avgGoals >= 2.5,
+    ]);
     pushCandidate({
       market: "Double Chance",
       option: "12",
       bookieOdds: dc12,
       fairOdds: fair12Odds,
-      confidence: Math.min(88, 100 - draw),
-      risk: "safe",
-      reason: `Low draw probability (${draw}%) with decisive winner separation`,
+      confidence: Math.min(89, (100 - draw) * 0.65 + poisson.p12 * 0.35),
+      consensusCount: consensus12,
+      risk: consensus12 >= 2 ? "safe" : "medium",
+      reason: `Low draw rate (${draw}%) with ${Math.round(poisson.p12)}% Poisson 12 split`,
     });
   }
 
-  // 4. Over 1.5 Goals (True Poisson + Scoring Trend Calibration — NOT hardcoded 75)
-  const teamO15Signal = [toNum(m.hgsOver15), toNum(m.agsOver15), toNum(m.hgcOver15), toNum(m.agcOver15)].filter((v) => v > 0);
+  // 4. Over 1.5 Goals (True Poisson + Scoring Trend Calibration + Recent Scoreline Gate)
+  const teamO15Signal = [toNum(md.hgsOver15), toNum(md.agsOver15), toNum(md.hgcOver15), toNum(md.agcOver15)].filter((v) => v > 0);
   const empO15 = teamO15Signal.length > 0 ? teamO15Signal.reduce((a, b) => a + b, 0) / teamO15Signal.length : 0;
-  const o15ModelProb = empO15 > 0 ? poisson.pOver15 * 0.65 + empO15 * 0.35 : poisson.pOver15;
-  const fairO15Odds = o15ModelProb > 0 ? Number((1 / ((o15ModelProb / 100) * 1.06)).toFixed(2)) : 1.26;
-  const effO15Odds = o15Odds >= 1.18 ? o15Odds : fairO15Odds;
-  const notLowGoalTrap = !(avgGoals > 0 && avgGoals <= 1.75 && cleanSheetAvg >= 45);
-  if (notLowGoalTrap && o15ModelProb >= 72 && (ignoreOdds || (effO15Odds >= 1.18 && effO15Odds <= 1.48))) {
+  const o15ModelProb = empO15 > 0 ? poisson.pOver15 * 0.62 + empO15 * 0.38 : poisson.pOver15;
+  const fairO15Odds = o15ModelProb > 0 ? Number((1 / ((o15ModelProb / 100) * 1.06)).toFixed(2)) : 1.24;
+  const effO15Odds = o15Odds >= 1.16 ? o15Odds : fairO15Odds;
+  const notLowGoalTrap =
+    (avgGoals === 0 || avgGoals >= 2.10) &&
+    poisson.lambdaTotal >= 2.20 &&
+    !(hcs >= 42 && acs >= 42) &&
+    !(hfts >= 35 && afts >= 35) &&
+    (recent.recentGoalsAvg === 0 || recent.recentGoalsAvg >= 1.85) &&
+    !(h2h.hasH2H && h2h.un25Rate >= 65);
+  if (notLowGoalTrap && o15ModelProb >= 77 && (ignoreOdds || (effO15Odds >= 1.16 && effO15Odds <= 1.48))) {
+    const consensusO15 = countTrue([
+      poisson.pOver15 >= 77,
+      empO15 >= 74,
+      avgGoals >= 2.45,
+      hfts <= 22 && afts <= 22,
+      recent.recentGoalsAvg >= 2.3,
+      h2h.hasH2H && (h2h.ov25Rate >= 55 || h2h.h2hOver15Rate >= 75),
+    ]);
     pushCandidate({
       market: "Over 1.5",
       option: "Over 1.5",
       bookieOdds: o15Odds,
       fairOdds: fairO15Odds,
-      confidence: Math.min(90, o15ModelProb + h2hGoalBoost * 0.5 + standings.goalsMotivationBoost),
+      confidence: Math.min(92, o15ModelProb + h2hGoalBoost * 0.45 + standings.goalsMotivationBoost * 0.6),
+      consensusCount: consensusO15,
       contextBonus: h2hGoalBoost + standings.goalsMotivationBoost,
-      risk: "safe",
+      risk: consensusO15 >= 2 ? "safe" : "medium",
       reason: `Poisson ${poisson.lambdaTotal.toFixed(2)} xG (${Math.round(o15ModelProb)}% O1.5 prob)`,
     });
   }
 
-  // 5. Clean 1X2 Home Win (Home Fortress + Table + Form + H2H)
-  if ((ignoreOdds ? hWin >= 56 : (hOdds >= 1.35 && hOdds <= 2.15 && hWin >= 50)) && !recent.homeIsSlumping && standings.awayEdge < 6) {
-    const isFortress = hppg >= 1.65 || standings.homeEdge >= 5;
-    const adjConf = hWin + (isFortress ? 4 : 0) + standings.homeEdge * 0.6 + homeFormBoost * 0.6 + h2hHomeBoost * 0.5;
+  // 5. Clean 1X2 Home Win (No coinflips — strict Poisson + Form + PPG Dominance + Non-Draw Gate)
+  const canHomeWin =
+    !outlier.isVolatileOutlier &&
+    !recent.homeIsSlumping &&
+    standings.awayEdge <= 1 &&
+    homeFormBoost >= 0 &&
+    hWin >= 58 &&
+    poisson.pHome >= 52 &&
+    hppg >= 1.55 &&
+    (appg === 0 || hppg - appg >= 0.40) &&
+    (ignoreOdds ? hWin >= 60 : hOdds >= 1.25 && hOdds <= 1.85);
+  if (canHomeWin) {
+    const isFortress = hWin >= 68 && poisson.pHome >= 62 && hppg >= 1.85 && !isDrawRisk;
+    const consensusHome = countTrue([
+      hWin >= 64,
+      poisson.pHome >= 58,
+      hppg - appg >= 0.65,
+      recent.hasRecent && recent.home.wins >= 3 && recent.recentDelta >= 0.6,
+      standings.homeEdge >= 4,
+      h2h.hasH2H && h2h.homeWinRate >= 60,
+    ]);
+    const adjConf = hWin * 0.65 + poisson.pHome * 0.35 + (isFortress ? 4 : 0) + standings.homeEdge * 0.5 + homeFormBoost * 0.5 + h2hHomeBoost * 0.4;
     pushCandidate({
       market: "1X2",
       option: "Home",
       bookieOdds: hOdds,
-      fairOdds: hWin > 0 ? Number((100 / hWin).toFixed(2)) : 1.65,
+      fairOdds: hWin > 0 ? Number((100 / hWin).toFixed(2)) : 1.55,
       confidence: Math.min(92, adjConf),
+      consensusCount: consensusHome,
       contextBonus: standings.homeEdge + homeFormBoost + h2hHomeBoost,
-      risk: isFortress && hWin >= 58 ? "safe" : "medium",
-      reason: isFortress ? `Dominant home edge (${hppg.toFixed(2)} PPG) & ${Math.round(hWin)}% win model` : `Clear home model edge (${Math.round(hWin)}%)`,
+      risk: isFortress && consensusHome >= 3 ? "safe" : "medium",
+      reason: isFortress ? `Dominant home fortress (${hppg.toFixed(2)} PPG) & ${Math.round(hWin)}% win` : `Multi-factor home edge (${Math.round(hWin)}%)`,
     });
   }
 
-  // 6. Clean 1X2 Away Win
-  if ((ignoreOdds ? aWin >= 54 : (aOdds >= 1.45 && aOdds <= 2.25 && aWin >= 46)) && !isHomeStrong && !recent.awayIsSlumping) {
-    const adjConf = aWin + standings.awayEdge * 0.6 + awayFormBoost * 0.6 + h2hAwayBoost * 0.5;
+  // 6. Clean 1X2 Away Win (Strict Road Dominance Gate)
+  const canAwayWin =
+    !outlier.isVolatileOutlier &&
+    !isHomeStrong &&
+    !recent.awayIsSlumping &&
+    awayFormBoost >= 0 &&
+    aWin >= 58 &&
+    poisson.pAway >= 50 &&
+    appg >= 1.65 &&
+    (hppg === 0 || appg - hppg >= 0.45) &&
+    (ignoreOdds ? aWin >= 60 : aOdds >= 1.30 && aOdds <= 1.90);
+  if (canAwayWin) {
+    const consensusAway = countTrue([
+      aWin >= 62,
+      poisson.pAway >= 56,
+      appg - hppg >= 0.65,
+      recent.hasRecent && recent.away.wins >= 3 && recent.recentDelta <= -0.6,
+      standings.awayEdge >= 4,
+      h2h.hasH2H && h2h.awayWinRate >= 60,
+    ]);
+    const adjConf = aWin * 0.65 + poisson.pAway * 0.35 + standings.awayEdge * 0.5 + awayFormBoost * 0.5 + h2hAwayBoost * 0.4;
     pushCandidate({
       market: "1X2",
       option: "Away",
       bookieOdds: aOdds,
-      fairOdds: aWin > 0 ? Number((100 / aWin).toFixed(2)) : 1.80,
+      fairOdds: aWin > 0 ? Number((100 / aWin).toFixed(2)) : 1.65,
       confidence: Math.min(90, adjConf),
+      consensusCount: consensusAway,
       contextBonus: standings.awayEdge + awayFormBoost + h2hAwayBoost,
-      risk: "medium",
-      reason: appg >= 1.6 ? `Superior road momentum (${appg.toFixed(2)} PPG) & ${Math.round(aWin)}% win model` : `Convincing away projection (${Math.round(aWin)}%)`,
+      risk: consensusAway >= 4 && aWin >= 68 ? "safe" : "medium",
+      reason: `Road dominance (${appg.toFixed(2)} PPG) & ${Math.round(aWin)}% away win`,
     });
   }
 
   // 7. Both Teams To Score (BTTS Yes)
-  const rawBtts = toNum(m.gg || m.btts);
-  const bttsChance = rawBtts > 0 ? rawBtts * 0.65 + poisson.pBtts * 0.35 : poisson.pBtts;
-  const fairBttsOdds = bttsChance > 0 ? Number((1 / ((bttsChance / 100) * 1.08)).toFixed(2)) : 1.72;
-  const effBttsOdds = bttsYesOdds >= 1.45 ? bttsYesOdds : fairBttsOdds;
-  const isBttsContradicted = cleanSheetAvg >= 45 || (hcs >= 50 && acs >= 50) || (hfts >= 40 && afts >= 40);
-  const h2hBttsAdj = h2h.hasH2H ? (h2h.bttsRate >= 65 ? 4 : h2h.bttsRate <= 25 ? -6 : 0) : 0;
-  if (!isBttsContradicted && bttsChance >= 56 && (ignoreOdds || (effBttsOdds >= 1.45 && effBttsOdds <= 2.15))) {
+  const rawBtts = toNum(md.gg || md.btts);
+  const bttsChance = rawBtts > 0 ? rawBtts * 0.62 + poisson.pBtts * 0.38 : poisson.pBtts;
+  const fairBttsOdds = bttsChance > 0 ? Number((1 / ((bttsChance / 100) * 1.08)).toFixed(2)) : 1.68;
+  const effBttsOdds = bttsYesOdds >= 1.42 ? bttsYesOdds : fairBttsOdds;
+  const isBttsContradicted =
+    cleanSheetAvg >= 38 ||
+    (hcs >= 44 && acs >= 44) ||
+    hfts >= 32 ||
+    afts >= 32 ||
+    (hgs > 0 && hgs < 1.15) ||
+    (ags > 0 && ags < 1.05) ||
+    (recent.recentGoalsAvg > 0 && recent.recentGoalsAvg < 2.25) ||
+    (h2h.hasH2H && h2h.bttsRate > 0 && h2h.bttsRate <= 30);
+  const h2hBttsAdj = h2h.hasH2H ? (h2h.bttsRate >= 65 ? 4 : h2h.bttsRate <= 25 ? -7 : 0) : 0;
+  if (!isBttsContradicted && bttsChance >= 62 && poisson.pBtts >= 57 && (ignoreOdds || (effBttsOdds >= 1.42 && effBttsOdds <= 2.05))) {
+    const consensusBtts = countTrue([
+      bttsChance >= 64,
+      poisson.pBtts >= 60,
+      hBtts >= 60 && aBtts >= 60,
+      hfts <= 20 && afts <= 20,
+      recent.recentGoalsAvg >= 2.6,
+      h2h.hasH2H && h2h.bttsRate >= 65,
+    ]);
     pushCandidate({
       market: "BTTS",
       option: "GG",
       bookieOdds: bttsYesOdds,
       fairOdds: fairBttsOdds,
-      confidence: bttsChance + h2hBttsAdj + standings.goalsMotivationBoost,
+      confidence: bttsChance + h2hBttsAdj + standings.goalsMotivationBoost * 0.6,
+      consensusCount: consensusBtts,
       contextBonus: h2hBttsAdj + standings.goalsMotivationBoost,
       risk: "aggressive",
       reason: `Dual scoring profile (Poisson BTTS ${Math.round(poisson.pBtts)}%, ${Math.round(bttsChance)}% blended)`,
@@ -899,21 +1098,42 @@ function extractEligibleMarkets(
   }
 
   // 8. Over 2.5 Goals
-  const rawO25 = toNum(m.ov25 || m.o25);
-  const o25Chance = rawO25 > 0 ? rawO25 * 0.65 + poisson.pOver25 * 0.35 : poisson.pOver25;
-  const fairO25Odds = o25Chance > 0 ? Number((1 / ((o25Chance / 100) * 1.08)).toFixed(2)) : 1.80;
-  const effO25Odds = o25Odds >= 1.48 ? o25Odds : fairO25Odds;
-  const isOverContradicted = (cleanSheetAvg >= 42 && ftsAvg >= 38) || (avgGoals > 0 && avgGoals <= 1.85) || (h2h.hasH2H && h2h.un25Rate >= 70);
-  if (!isOverContradicted && o25Chance >= 55 && (ignoreOdds || (effO25Odds >= 1.48 && effO25Odds <= 2.25))) {
+  const rawO25 = toNum(md.ov25 || md.o25);
+  const o25Chance = rawO25 > 0 ? rawO25 * 0.62 + poisson.pOver25 * 0.38 : poisson.pOver25;
+  const fairO25Odds = o25Chance > 0 ? Number((1 / ((o25Chance / 100) * 1.08)).toFixed(2)) : 1.72;
+  const effO25Odds = o25Odds >= 1.45 ? o25Odds : fairO25Odds;
+  const isOverContradicted =
+    cleanSheetAvg >= 36 ||
+    ftsAvg >= 32 ||
+    (avgGoals > 0 && avgGoals < 2.45) ||
+    poisson.lambdaTotal < 2.65 ||
+    (recent.recentGoalsAvg > 0 && recent.recentGoalsAvg < 2.30) ||
+    (h2h.hasH2H && h2h.un25Rate >= 60);
+  if (
+    !isOverContradicted &&
+    o25Chance >= 62 &&
+    poisson.pOver25 >= 58 &&
+    ((hOv2 >= 48 && aOv2 >= 45) || recent.recentGoalsAvg >= 2.65) &&
+    (ignoreOdds || (effO25Odds >= 1.45 && effO25Odds <= 2.10))
+  ) {
+    const consensusO25 = countTrue([
+      o25Chance >= 64,
+      poisson.pOver25 >= 60,
+      avgGoals >= 2.85,
+      hOv2 >= 60 && aOv2 >= 55,
+      recent.recentGoalsAvg >= 2.8,
+      h2h.hasH2H && (h2h.ov25Rate >= 65 || h2h.recentAvgGoals >= 2.8),
+    ]);
     pushCandidate({
       market: "Over 2.5",
       option: "Over 2.5",
       bookieOdds: o25Odds,
       fairOdds: fairO25Odds,
-      confidence: o25Chance + h2hGoalBoost + standings.goalsMotivationBoost,
+      confidence: o25Chance + h2hGoalBoost * 0.6 + standings.goalsMotivationBoost * 0.6,
+      consensusCount: consensusO25,
       contextBonus: h2hGoalBoost + standings.goalsMotivationBoost,
       risk: "aggressive",
-      reason: `High goal tempo (${poisson.lambdaTotal.toFixed(2)} xG, ${Math.round(o25Chance)}% O2.5 model)`,
+      reason: `High goal tempo (${poisson.lambdaTotal.toFixed(2)} xG, ${Math.round(o25Chance)}% O2.5)`,
     });
   }
 
@@ -922,146 +1142,234 @@ function extractEligibleMarkets(
   const hasFTSSupport25 = ftsAvg >= 40 || (hfts >= 38 && afts >= 38);
   const isAvgGoalsLow25 = avgGoals > 0 && avgGoals <= 1.90;
   const notHighOverTrend25 = hOv2 <= 35 && aOv2 <= 35;
-  const isPredLowScore25 = parsedScore && parsedScore.total <= 1;
+  const isPredLowScore25 = parsedScore !== null && parsedScore.total <= 1;
   const h2hNotOver25 = h2hUN === 0 || h2hUN >= 60;
-  const isUnder25Supported = un25 >= 68 && hasCSDefense25 && hasFTSSupport25 && isAvgGoalsLow25 && notHighOverTrend25 && isPredLowScore25 && h2hNotOver25;
+  const recentLow25 = recent.recentGoalsAvg === 0 || recent.recentGoalsAvg <= 2.25;
+  const isUnder25Supported =
+    un25 >= 68 &&
+    poisson.pUnder25 >= 64 &&
+    hasCSDefense25 &&
+    hasFTSSupport25 &&
+    isAvgGoalsLow25 &&
+    notHighOverTrend25 &&
+    isPredLowScore25 &&
+    h2hNotOver25 &&
+    recentLow25;
   const fairU25Odds = un25 > 0 ? Number((1 / ((un25 / 100) * 1.08)).toFixed(2)) : 1.75;
   const effU25Odds = u25Odds >= 1.45 ? u25Odds : fairU25Odds;
 
-  if (isUnder25Supported && (ignoreOdds || (effU25Odds >= 1.45 && effU25Odds <= 2.25))) {
+  if (isUnder25Supported && (ignoreOdds || (effU25Odds >= 1.45 && effU25Odds <= 2.10))) {
+    const consensusU25 = countTrue([
+      un25 >= 70,
+      poisson.pUnder25 >= 66,
+      hasCSDefense25,
+      hasFTSSupport25,
+      under25ScoreSum >= 52,
+      recent.recentGoalsAvg > 0 && recent.recentGoalsAvg <= 2.1,
+    ]);
     pushCandidate({
       market: "Under 2.5",
       option: "Under 2.5",
       bookieOdds: u25Odds,
       fairOdds: fairU25Odds,
-      confidence: Math.min(88, un25 + (h2hUN >= 65 ? 3 : 0)),
+      confidence: Math.min(89, un25 * 0.65 + poisson.pUnder25 * 0.35 + (h2hUN >= 65 ? 3 : 0)),
+      consensusCount: consensusU25,
       contextBonus: h2hUN >= 65 ? 4 : 0,
       risk: "medium",
-      reason: `Defensive containment (${Math.round(cleanSheetAvg)}% CS, ${Math.round(ftsAvg)}% FTS, ${avgGoals.toFixed(2)} avg goals)`,
+      reason: `Defensive lock (${Math.round(cleanSheetAvg)}% CS, ${Math.round(ftsAvg)}% FTS, ${avgGoals.toFixed(2)} avg goals)`,
     });
   }
 
-  // 10. Under 3.5 Goals (Safe Defensive Cushion)
-  const isAvgUnder35 = avgGoals === 0 || avgGoals <= 2.55;
-  const hasU35DefensiveBase = cleanSheetAvg >= 22 || ftsAvg >= 22 || hcs >= 28 || acs >= 28 || hfts >= 25 || afts >= 25;
-  const isPredUnder35 = !parsedScore || parsedScore.total <= 3;
-  const notHighScoringClash = !(hOv2 >= 65 && aOv2 >= 65) && !(h2h.hasH2H && h2h.ov25Rate >= 75);
-  const isUnder35Supported = (un25 >= 50 || (hppg > 0 && hppg <= 1.40 && appg > 0 && appg <= 1.40)) && isAvgUnder35 && hasU35DefensiveBase && isPredUnder35 && notHighScoringClash;
-  const fairU35Odds = un25 > 0 ? Number((1 / (Math.min(0.88, (un25 + 20) / 100) * 1.06)).toFixed(2)) : 1.28;
+  // 10. Under 3.5 Goals (Strict Lockdown Gate — blocks high-tempo Serie A/Eredivisie traps)
+  const isAvgUnder35 = avgGoals > 0 && avgGoals <= 2.25;
+  const hasU35DefensiveBase = cleanSheetAvg >= 32 || ftsAvg >= 32;
+  const isPredUnder35 = !parsedScore || parsedScore.total <= 2;
+  const notHighScoringClash =
+    hOv2 <= 50 &&
+    aOv2 <= 50 &&
+    !(h2h.hasH2H && (h2h.ov25Rate >= 60 || (h2h.recentAvgGoals > 0 && h2h.recentAvgGoals > 2.75)));
+  const recentNotHighU35 = recent.recentGoalsAvg === 0 || recent.recentGoalsAvg <= 2.55;
+  const isUnder35Supported =
+    un25 >= 56 &&
+    poisson.pUnder35 >= 78 &&
+    poisson.lambdaTotal <= 2.40 &&
+    isAvgUnder35 &&
+    hasU35DefensiveBase &&
+    isPredUnder35 &&
+    notHighScoringClash &&
+    recentNotHighU35;
+  const fairU35Odds = poisson.pUnder35 > 0 ? Number((1 / (Math.min(0.86, poisson.pUnder35 / 100) * 1.06)).toFixed(2)) : 1.28;
   const effU35Odds = u35Odds >= 1.18 ? u35Odds : fairU35Odds;
 
   if (isUnder35Supported && (ignoreOdds || (effU35Odds >= 1.18 && effU35Odds <= 1.45))) {
+    const consensusU35 = countTrue([
+      un25 >= 58,
+      poisson.pUnder35 >= 80,
+      avgGoals <= 2.15,
+      cleanSheetAvg >= 34 && ftsAvg >= 32,
+      under25ScoreSum >= 48,
+      recent.recentGoalsAvg > 0 && recent.recentGoalsAvg <= 2.3,
+    ]);
     pushCandidate({
       market: "Under 3.5",
       option: "Under 3.5",
       bookieOdds: u35Odds,
       fairOdds: fairU35Odds,
-      confidence: Math.min(86, un25 > 0 ? un25 + 12 : 78),
-      risk: "safe",
-      reason: `Defensive resilience (${Math.round(cleanSheetAvg)}% CS / ${Math.round(ftsAvg)}% FTS)`,
+      confidence: Math.min(88, Math.round(poisson.pUnder35 * 0.6 + Math.min(92, un25 + 16) * 0.4)),
+      consensusCount: consensusU35,
+      risk: consensusU35 >= 3 ? "safe" : "medium",
+      reason: `Containment (${Math.round(cleanSheetAvg)}% CS, ${poisson.lambdaTotal.toFixed(2)} xG, ${Math.round(poisson.pUnder35)}% U3.5)`,
     });
   }
 
-  // 11. Combo Bet Markets (e.g. "Home and Over 1.5", "GG and Over 2.5", "1X and Over 1.5")
-  // Note: Synthesized with realistic bookmaker fair odds & clear Telegram-bot readable names!
-  if (hWin >= 52 && o15ModelProb >= 72 && poisson.pHomeAndOver15 >= 46 && !recent.homeIsSlumping && standings.awayEdge < 4) {
-    const comboOdds = hOdds >= 1.30 ? Number(Math.max(1.55, Math.min(2.65, hOdds * 1.18)).toFixed(2)) : Number((1 / ((poisson.pHomeAndOver15 / 100) * 1.08)).toFixed(2));
-    if (ignoreOdds || (comboOdds >= 1.45 && comboOdds <= 2.65)) {
+  // 11. Combo Bet Markets (Calibrated with stricter Poisson & Form consensus)
+  if (
+    !outlier.isVolatileOutlier &&
+    hWin >= 60 &&
+    o15ModelProb >= 76 &&
+    poisson.pHomeAndOver15 >= 52 &&
+    !recent.homeIsSlumping &&
+    standings.awayEdge < 3 &&
+    hppg >= 1.65
+  ) {
+    const comboOdds = hOdds >= 1.28 ? Number(Math.max(1.48, Math.min(2.35, hOdds * 1.18)).toFixed(2)) : Number((1 / ((poisson.pHomeAndOver15 / 100) * 1.08)).toFixed(2));
+    if (ignoreOdds || (comboOdds >= 1.42 && comboOdds <= 2.35)) {
+      const consensusComboH = countTrue([
+        hWin >= 62,
+        poisson.pHomeAndOver15 >= 54,
+        hppg >= 1.75 && hppg - appg >= 0.5,
+        recent.hasRecent && !recent.homeIsSlumping && recent.recentDelta >= 0.4,
+        standings.homeEdge >= 3,
+      ]);
       pushCandidate({
         market: "Combo",
         option: "Home and Over 1.5",
-        bookieOdds: hOdds >= 1.30 ? comboOdds : 0,
+        bookieOdds: hOdds >= 1.28 ? comboOdds : 0,
         fairOdds: comboOdds,
-        confidence: Math.round(Math.min(84, poisson.pHomeAndOver15 * 0.45 + hWin * 0.55 + standings.homeEdge * 0.5)),
+        confidence: Math.round(Math.min(86, poisson.pHomeAndOver15 * 0.45 + hWin * 0.55 + standings.homeEdge * 0.4)),
+        consensusCount: consensusComboH,
         contextBonus: standings.homeEdge + homeFormBoost,
         risk: "medium",
-        reason: `Strong home win (${Math.round(hWin)}%) + high goal expectancy (${poisson.lambdaTotal.toFixed(2)} xG)`,
+        reason: `Dominant home win (${Math.round(hWin)}%) + ${poisson.lambdaTotal.toFixed(2)} xG`,
       });
     }
   }
 
-  if (raw1XProb >= 68 && o15ModelProb >= 74 && poisson.p1XAndOver15 >= 58 && !recent.homeIsSlumping) {
+  if (
+    raw1XProb >= 74 &&
+    o15ModelProb >= 77 &&
+    poisson.p1XAndOver15 >= 64 &&
+    !recent.homeIsSlumping &&
+    standings.awayEdge < 3 &&
+    notLowGoalTrap
+  ) {
     const base1X = dc1X >= 1.15 ? dc1X : fair1XOdds;
-    const combo1XO15Odds = Number(Math.max(1.38, Math.min(1.95, base1X * 1.16)).toFixed(2));
-    if (ignoreOdds || (combo1XO15Odds >= 1.35 && combo1XO15Odds <= 1.95)) {
+    const combo1XO15Odds = Number(Math.max(1.36, Math.min(1.85, base1X * 1.15)).toFixed(2));
+    if (ignoreOdds || (combo1XO15Odds >= 1.35 && combo1XO15Odds <= 1.85)) {
+      const consensus1XO15 = countTrue([
+        raw1XProb >= 76,
+        poisson.p1XAndOver15 >= 66,
+        o15ModelProb >= 78,
+        !recent.homeIsSlumping && recent.recentDelta >= 0,
+        standings.homeEdge >= 3,
+      ]);
       pushCandidate({
         market: "Combo",
         option: "1X and Over 1.5",
         bookieOdds: dc1X >= 1.15 && o15Odds >= 1.15 ? combo1XO15Odds : 0,
         fairOdds: combo1XO15Odds,
-        confidence: Math.round(Math.min(86, poisson.p1XAndOver15 * 0.5 + (raw1XProb + o15ModelProb) * 0.25)),
+        confidence: Math.round(Math.min(88, poisson.p1XAndOver15 * 0.48 + (raw1XProb + o15ModelProb) * 0.26)),
+        consensusCount: consensus1XO15,
         contextBonus: standings.homeEdge + h2hHomeBoost,
-        risk: "safe",
-        reason: `Home double chance + Over 1.5 goals synergy (${Math.round(poisson.p1XAndOver15)}% Poisson)`,
+        risk: consensus1XO15 >= 3 ? "safe" : "medium",
+        reason: `1X cushion + Over 1.5 synergy (${Math.round(poisson.p1XAndOver15)}% Poisson)`,
       });
     }
   }
 
-  if (!isBttsContradicted && !isOverContradicted && bttsChance >= 58 && o25Chance >= 58 && poisson.pGGAndOver25 >= 42) {
+  if (!isBttsContradicted && !isOverContradicted && bttsChance >= 64 && o25Chance >= 64 && poisson.pGGAndOver25 >= 48) {
     const baseBtts = bttsYesOdds >= 1.40 ? bttsYesOdds : fairBttsOdds;
-    const comboGG25Odds = Number(Math.max(1.85, Math.min(2.75, baseBtts * 1.24)).toFixed(2));
-    if (ignoreOdds || (comboGG25Odds >= 1.80 && comboGG25Odds <= 2.80)) {
+    const comboGG25Odds = Number(Math.max(1.80, Math.min(2.45, baseBtts * 1.22)).toFixed(2));
+    if (ignoreOdds || (comboGG25Odds >= 1.75 && comboGG25Odds <= 2.45)) {
+      const consensusGG25 = countTrue([
+        bttsChance >= 65,
+        o25Chance >= 65,
+        poisson.pGGAndOver25 >= 50,
+        recent.recentGoalsAvg >= 2.8,
+        h2h.hasH2H && h2h.ov25Rate >= 65 && h2h.bttsRate >= 60,
+      ]);
       pushCandidate({
         market: "Combo",
         option: "GG and Over 2.5",
         bookieOdds: bttsYesOdds >= 1.40 && o25Odds >= 1.40 ? comboGG25Odds : 0,
         fairOdds: comboGG25Odds,
-        confidence: Math.round(Math.min(78, (bttsChance + o25Chance) * 0.42 + h2hGoalBoost)),
+        confidence: Math.round(Math.min(80, (bttsChance + o25Chance) * 0.44 + h2hGoalBoost * 0.6)),
+        consensusCount: consensusGG25,
         contextBonus: h2hGoalBoost + h2hBttsAdj,
         risk: "aggressive",
-        reason: `Both teams attacking (${Math.round(bttsChance)}% BTTS) & ${Math.round(o25Chance)}% Over 2.5 projection`,
+        reason: `Attacking shootout (${Math.round(bttsChance)}% BTTS & ${Math.round(o25Chance)}% O2.5)`,
       });
     }
   }
 
-  if (aWin >= 48 && o15ModelProb >= 72 && poisson.pAwayAndOver15 >= 44 && !isHomeStrong && !recent.awayIsSlumping) {
-    const comboAwayOdds = aOdds >= 1.35 ? Number(Math.max(1.65, Math.min(2.85, aOdds * 1.18)).toFixed(2)) : Number((1 / ((poisson.pAwayAndOver15 / 100) * 1.08)).toFixed(2));
-    if (ignoreOdds || (comboAwayOdds >= 1.50 && comboAwayOdds <= 2.85)) {
+  if (!outlier.isVolatileOutlier && aWin >= 56 && o15ModelProb >= 75 && poisson.pAwayAndOver15 >= 48 && !isHomeStrong && !recent.awayIsSlumping) {
+    const comboAwayOdds = aOdds >= 1.35 ? Number(Math.max(1.55, Math.min(2.45, aOdds * 1.18)).toFixed(2)) : Number((1 / ((poisson.pAwayAndOver15 / 100) * 1.08)).toFixed(2));
+    if (ignoreOdds || (comboAwayOdds >= 1.48 && comboAwayOdds <= 2.45)) {
+      const consensusAwayCombo = countTrue([
+        aWin >= 58,
+        poisson.pAwayAndOver15 >= 50,
+        appg >= 1.70 && appg - hppg >= 0.5,
+        recent.hasRecent && !recent.awayIsSlumping && recent.recentDelta <= -0.4,
+        standings.awayEdge >= 3,
+      ]);
       pushCandidate({
         market: "Combo",
         option: "Away and Over 1.5",
         bookieOdds: aOdds >= 1.35 ? comboAwayOdds : 0,
         fairOdds: comboAwayOdds,
-        confidence: Math.round(Math.min(82, poisson.pAwayAndOver15 * 0.45 + aWin * 0.55 + standings.awayEdge * 0.5)),
+        confidence: Math.round(Math.min(83, poisson.pAwayAndOver15 * 0.45 + aWin * 0.55 + standings.awayEdge * 0.4)),
+        consensusCount: consensusAwayCombo,
         contextBonus: standings.awayEdge + awayFormBoost,
         risk: "aggressive",
-        reason: `Away victory + Over 1.5 goals (${Math.round(aWin)}% away model, ${poisson.lambdaTotal.toFixed(2)} xG)`,
+        reason: `Away win + Over 1.5 goals (${Math.round(aWin)}% away, ${poisson.lambdaTotal.toFixed(2)} xG)`,
       });
     }
   }
 
-  // Fallback to recommended pick if available (or model best direction in Odds-Free mode)
+  // Fallback to recommended pick only if statistically strong (or in Odds-Free mode)
   if (candidates.length === 0) {
-    if (m.recommended?.option && (ignoreOdds || m.pickOdds >= 1.15)) {
+    if (md.recommended?.option && toNum(md.chance, 0) >= 65 && (ignoreOdds || (toNum(md.pickOdds) >= 1.15 && toNum(md.pickOdds) <= 1.85))) {
       pushCandidate({
-        market: m.recommended.market || "1X2",
-        option: m.recommended.option,
-        bookieOdds: toNum(m.pickOdds),
-        fairOdds: toNum(m.pickOdds, 1.5),
-        confidence: toNum(m.chance, 65),
+        market: md.recommended.market || "Double Chance",
+        option: md.recommended.option,
+        bookieOdds: toNum(md.pickOdds),
+        fairOdds: toNum(md.pickOdds, 1.45),
+        confidence: toNum(md.chance, 68),
+        consensusCount: 1,
         risk: "medium",
-        reason: m.recommended.reason || "Algorithmic model consensus pick",
+        reason: md.recommended.reason || "Algorithmic model consensus pick",
       });
     } else if (ignoreOdds) {
-      // Pure statistical fallback when odds are absent
-      if (raw1XProb >= 62) {
+      if (raw1XProb >= 66 && poisson.p1X >= 65) {
         pushCandidate({
           market: "Double Chance",
           option: "1X",
           bookieOdds: dc1X,
           fairOdds: fair1XOdds,
           confidence: raw1XProb,
+          consensusCount: 1,
           contextBonus: standings.homeEdge + homeFormBoost,
           risk: "safe",
           reason: `Statistical 1X edge (${Math.round(raw1XProb)}%)`,
         });
-      } else if (o15ModelProb >= 68) {
+      } else if (o15ModelProb >= 72 && poisson.lambdaTotal >= 2.1) {
         pushCandidate({
           market: "Over 1.5",
           option: "Over 1.5",
           bookieOdds: o15Odds,
           fairOdds: fairO15Odds,
           confidence: o15ModelProb,
+          consensusCount: 1,
           contextBonus: h2hGoalBoost,
           risk: "safe",
           reason: `Statistical Over 1.5 model (${Math.round(o15ModelProb)}%)`,
@@ -1181,12 +1489,15 @@ function buildSlip(
   });
 
   const maxAllowedLegs = isJackpot
-    ? Math.max(maxLegs, targetMinOdds >= 5000 ? 28 : targetMinOdds >= 3000 ? 24 : 20)
+    ? Math.max(maxLegs, targetMinOdds >= 5000 ? 24 : targetMinOdds >= 3000 ? 21 : 18)
     : maxLegs;
+  const maxLegOddsCap = targetMaxOdds <= 4.0 ? 1.65 : targetMaxOdds <= 15.0 ? 1.85 : 2.15;
 
   // Helper to run a filtered pass over sorted candidates
   const runSelectionPass = (opts: {
     allowLowerTier: boolean;
+    requireConsensus?: boolean;
+    requireBookie?: boolean;
     maxUsageAllowed: number;
     maxLeagueCap: number;
     maxMarketCap: number;
@@ -1196,6 +1507,9 @@ function buildSlip(
       const m = item.match;
       const c = item.candidate;
       if (!opts.allowLowerTier && c.leagueTier >= 4) continue;
+      if (opts.requireConsensus && (c.consensusCount || 0) < 2) continue;
+      if (opts.requireBookie && !c.hasBookieOdds) continue;
+      if (!isJackpot && c.odds > maxLegOddsCap) continue;
 
       const matchName = String(m.match || `${m.homeTeam} vs ${m.awayTeam}`);
       const matchKey = normKey(matchName);
@@ -1233,6 +1547,7 @@ function buildSlip(
         hasBookieOdds: c.hasBookieOdds,
         leagueTier: c.leagueTier,
         qualityScore: Math.round(c.qualityScore),
+        consensusCount: c.consensusCount,
       });
 
       recordMatchUsage(matchKey, c.market);
@@ -1253,47 +1568,65 @@ function buildSlip(
     }
   };
 
-  // Pass 1: Priority Tier 1-3 Big/Major Leagues + Unused Matches ONLY
+  // Pass 1: Strict multi-signal consensus (>= 2 independent factors) + Verified Bookie Odds + Tier 1-3 + Fresh Unused Matches
   runSelectionPass({
     allowLowerTier: false,
+    requireConsensus: true,
+    requireBookie: true,
     maxUsageAllowed: 1,
     maxLeagueCap: maxPerLeague,
     maxMarketCap: maxPerMarket,
   });
 
-  // Pass 1B: If Big/Major Leagues had enough matches to fill with different-market reuse, prefer Tier 1-3 over Tier 4
+  // Pass 1A: Relax bookie/consensus requirement slightly before reusing matches or entering Tier 4
+  if (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds) {
+    runSelectionPass({
+      allowLowerTier: false,
+      requireConsensus: false,
+      requireBookie: !isJackpot && targetMaxOdds <= 4.0,
+      maxUsageAllowed: 1,
+      maxLeagueCap: maxPerLeague,
+      maxMarketCap: maxPerMarket,
+    });
+  }
+
+  // Pass 1B: If Major Leagues still need legs, allow cross-slip non-duplicate market reuse
   if (!isJackpot && (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds)) {
     runSelectionPass({
       allowLowerTier: false,
+      requireConsensus: true,
       maxUsageAllowed: maxGlobalUsage,
       maxLeagueCap: maxPerLeague + 1,
       maxMarketCap: maxPerMarket + 1,
     });
   }
 
-  // Pass 2A: Only pull from Tier 4 Lower/Unpopular Leagues if Major Leagues didn't reach minLegs / targetMinOdds
+  // Pass 2A: Pull from Tier 4 Lower Leagues ONLY if Major Leagues didn't reach minLegs / targetMinOdds
   if (!isJackpot && (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds)) {
     runSelectionPass({
       allowLowerTier: true,
+      requireConsensus: false,
       maxUsageAllowed: maxGlobalUsage,
       maxLeagueCap: maxPerLeague + 1,
       maxMarketCap: maxPerMarket + 1,
     });
   }
 
-  // Pass 2B (Jackpot Progressive Target Guarantee): Compound additional legs (Major leagues first, then Lower if needed)
+  // Pass 2B (Jackpot Progressive Target Guarantee): Compound quality consensus legs first without runaway 30-leg bloat
   if (isJackpot && cumulativeOdds < targetMinOdds) {
-    const maxLegCeiling = targetMinOdds >= 5000 ? 30 : targetMinOdds >= 3000 ? 26 : 22;
+    const maxLegCeiling = targetMinOdds >= 5000 ? 25 : targetMinOdds >= 3000 ? 22 : 19;
     runSelectionPass({
       allowLowerTier: false,
+      requireConsensus: true,
       maxUsageAllowed: maxGlobalUsage,
-      maxLeagueCap: 4,
-      maxMarketCap: 6,
+      maxLeagueCap: 3,
+      maxMarketCap: 5,
       stopAtCeiling: maxLegCeiling,
     });
     if (cumulativeOdds < targetMinOdds && chosenLegs.length < maxLegCeiling) {
       runSelectionPass({
         allowLowerTier: true,
+        requireConsensus: false,
         maxUsageAllowed: maxGlobalUsage,
         maxLeagueCap: 4,
         maxMarketCap: 6,
@@ -1352,11 +1685,14 @@ function buildOddsFreeTopSlip(
     }
   }
 
-  // Prioritize Tier 1-3 Big Leagues first, then sort by qualityScore desc
+  // Prioritize Tier 1-3 Big Leagues + high multi-signal consensus, then qualityScore desc
   bestPerMatch.sort((a, b) => {
     const tierA = a.candidate.leagueTier <= 3 ? 0 : 1;
     const tierB = b.candidate.leagueTier <= 3 ? 0 : 1;
     if (tierA !== tierB) return tierA - tierB;
+    const cA = (a.candidate.consensusCount || 0) >= 2 ? 0 : 1;
+    const cB = (b.candidate.consensusCount || 0) >= 2 ? 0 : 1;
+    if (cA !== cB) return cA - cB;
     return b.candidate.qualityScore - a.candidate.qualityScore;
   });
 
@@ -1374,6 +1710,7 @@ function buildOddsFreeTopSlip(
     hasBookieOdds: c.hasBookieOdds,
     leagueTier: c.leagueTier,
     qualityScore: Math.round(c.qualityScore),
+    consensusCount: c.consensusCount,
   }));
 
   selected.sort((a, b) => {
@@ -1399,8 +1736,9 @@ async function persistCuratedSlips(
     for (const slip of slips) {
       if (!slip.matches || slip.matches.length === 0) continue;
       const slipRecordId = `${slip.id}_${scope}_${slip.id === "longshot_1000x" ? weekRange.mondayISO : dateISO}`;
-      const stake = Number(slip.stake || 1000);
-      const potentialWin = Number(slip.potentialWin || Math.round(stake * slip.combinedOdds));
+      const stake = resolveSlipStake(slip.combinedOdds, slip.stake);
+      const effectiveMultiplier = slip.combinedOdds > 1 ? slip.combinedOdds : 1;
+      const potentialWin = Number(slip.potentialWin || Math.round(stake * effectiveMultiplier));
 
       const [existing] = await sql`
         SELECT id, status, matches, admin_trimmed FROM curated_multi_bet_history WHERE id = ${slipRecordId} LIMIT 1
@@ -1585,23 +1923,26 @@ async function autoSettlePendingSlips() {
       if (!legs.length) continue;
 
       let anyLost = false;
-      let allDecided = true;
-      let allWon = true;
+      let wonLegsCount = 0;
+      let pendingLegsCount = 0;
+      let postponedLegsCount = 0;
       let legsModified = false;
+      let activeOdds = 1.0;
 
       for (const leg of legs) {
         const legDate = getMatchDateStr(leg);
         const legTime = String(leg.time || "").trim();
+        const legOdds = Number(leg.odds || 0) > 1 ? Number(leg.odds) : 1.0;
 
-        // 1. If match is NOT finished (future date or match kickoff hasn't completed), it CANNOT have an FT score!
+        // 1. If match is NOT finished (future date or kickoff hasn't completed), it CANNOT have an FT score!
         if (!isMatchFinished(legDate, legTime)) {
           if (leg.status !== "pending" || leg.ftScore) {
             leg.status = "pending";
             leg.ftScore = null;
             legsModified = true;
           }
-          allDecided = false;
-          allWon = false;
+          pendingLegsCount++;
+          activeOdds *= legOdds;
           continue;
         }
 
@@ -1623,31 +1964,56 @@ async function autoSettlePendingSlips() {
           }
           if (outcome === "lost") {
             anyLost = true;
-          } else if (outcome !== "won") {
-            allDecided = false;
-            allWon = false;
+            activeOdds *= legOdds;
+          } else if (outcome === "won") {
+            wonLegsCount++;
+            activeOdds *= legOdds;
+          } else {
+            pendingLegsCount++;
+            activeOdds *= legOdds;
           }
+        } else if (isMatchOverduePostponed(legDate, legTime, 48)) {
+          // Any match without official outcome >= 48 hours after scheduled kickoff is declared Postponed (1.00x void)
+          if (leg.status !== "postponed" || leg.ftScore) {
+            leg.status = "postponed";
+            leg.ftScore = null;
+            legsModified = true;
+          }
+          postponedLegsCount++;
         } else {
-          // Finished date, but official score not yet published in database
+          // Finished date within 48h window, official score not yet published
           if (leg.status !== "pending" || leg.ftScore) {
-            // Revert any fake or predicted score
             leg.status = "pending";
             leg.ftScore = null;
             legsModified = true;
           }
-          allDecided = false;
-          allWon = false;
+          pendingLegsCount++;
+          activeOdds *= legOdds;
         }
       }
 
-      let newStatus = "pending";
+      let newStatus: "pending" | "won" | "lost" | "postponed" = "pending";
       if (anyLost) {
         newStatus = "lost";
-      } else if (allDecided && allWon) {
+      } else if (pendingLegsCount === 0 && wonLegsCount > 0) {
         newStatus = "won";
+      } else if (pendingLegsCount === 0 && postponedLegsCount === legs.length) {
+        newStatus = "postponed";
       }
 
-      if (newStatus !== slip.status || legsModified) {
+      const rawCombined = Number(slip.combined_odds || 0);
+      const nextCombinedOdds =
+        postponedLegsCount > 0 && rawCombined > 1.05
+          ? Number(activeOdds.toFixed(2))
+          : rawCombined;
+      const nextStake = resolveSlipStake(nextCombinedOdds, slip.stake);
+      const nextPotentialWin = Math.round(nextStake * (nextCombinedOdds > 1 ? nextCombinedOdds : 1));
+
+      if (
+        newStatus !== slip.status ||
+        legsModified ||
+        (postponedLegsCount > 0 && Math.abs(nextCombinedOdds - rawCombined) >= 0.01)
+      ) {
         const settledDateVal =
           newStatus !== "pending"
             ? (slip.settled_date ? toSafeDateISO(slip.settled_date) : getLagosDateISO(0))
@@ -1657,6 +2023,9 @@ async function autoSettlePendingSlips() {
           UPDATE curated_multi_bet_history
           SET status = ${newStatus},
               matches = ${JSON.stringify(legs)},
+              combined_odds = ${nextCombinedOdds},
+              stake = ${nextStake},
+              potential_win = ${nextPotentialWin},
               settled_date = ${settledDateVal},
               updated_at = NOW()
           WHERE id = ${slip.id}
@@ -1971,17 +2340,18 @@ export async function GET(req: Request) {
       const wonCount = historyRows.filter((r) => r.status === "won").length;
       const lostCount = historyRows.filter((r) => r.status === "lost").length;
       const pendingCount = historyRows.filter((r) => r.status === "pending").length;
+      const postponedCount = historyRows.filter((r) => r.status === "postponed").length;
       const settledCount = wonCount + lostCount;
       const strikeRate = settledCount > 0 ? Math.round((wonCount / settledCount) * 100) : 85;
 
       let totalStake = 0;
       let totalReturn = 0;
       for (const r of historyRows) {
-        const stake = Number(r.stake || 1000);
         const odds = Number(r.combined_odds || 2.0);
+        const stake = resolveSlipStake(odds, r.stake);
         if (r.status === "won") {
           totalStake += stake;
-          totalReturn += stake * odds;
+          totalReturn += stake * (odds > 0 ? odds : 1);
         } else if (r.status === "lost") {
           totalStake += stake;
         }
@@ -1995,6 +2365,7 @@ export async function GET(req: Request) {
         wonCount,
         lostCount,
         pendingCount,
+        postponedCount,
         strikeRate: `${strikeRate}%`,
         roi: roiPct >= 0 ? `+${roiPct}%` : `${roiPct}%`,
         netProfitNaira: netProfit,
@@ -2031,16 +2402,20 @@ export async function GET(req: Request) {
             parsedMatches = [];
           }
 
+          const combined = Number(r.combined_odds) || 0;
+          const resolvedStake = resolveSlipStake(combined, r.stake);
+          const resolvedPotentialWin = Math.round(resolvedStake * (combined > 1 ? combined : 1));
+
           return {
             id: r.id,
             presetTier: r.preset_tier,
             scope: r.scope,
             title: r.title,
             targetOdds: r.target_odds,
-            combinedOdds: Number(r.combined_odds) || 0,
+            combinedOdds: combined,
             confidence: Number(r.confidence) || 0,
-            stake: Number(r.stake || 1000),
-            potentialWin: Number(r.potential_win || Math.round(Number(r.stake || 1000) * Number(r.combined_odds || 0))),
+            stake: resolvedStake,
+            potentialWin: resolvedPotentialWin,
             status: r.status,
             createdDate: toSafeDateISO(r.created_date),
             settledDate: r.settled_date ? toSafeDateISO(r.settled_date) : null,
@@ -2079,15 +2454,18 @@ export async function GET(req: Request) {
       const { sunISO: weekendSunISO } = getUpcomingWeekendRange();
 
     // ------------------------------------------------------------------
-    // POOL 1: TODAY POOL (Strict calendar today ONLY - NEVER use tomorrow)
-    // If fewer than 4 matches exist for today, we still only use today's matches
-    // and surface a clear insufficientTodayMatches flag instead of silently
-    // pulling in tomorrow's fixtures.
+    // POOL 1: TODAY POOL (Strict calendar today ONLY - exclude already kicked-off / settled fixtures)
     // ------------------------------------------------------------------
-    const todayMatches = allMatches.filter((m) => {
+    const rawTodayMatches = allMatches.filter((m) => {
       const d = getMatchDateStr(m);
       return d === todayISO;
     });
+    const upcomingTodayMatches = rawTodayMatches.filter(isMatchEligibleForNewSlip);
+    // Use pre-kickoff matches whenever >= 4 exist; fall back to un-scored today fixtures only if late in the day
+    const todayMatches =
+      upcomingTodayMatches.length >= 4
+        ? upcomingTodayMatches
+        : rawTodayMatches.filter((m) => !parseFtScore(m?.ftScore ?? m?.ft_score ?? m?.raw_data?.ftScore));
     // HARD RULE: Never use tomorrowISO for today's slip – state it clearly instead
     const candidateToday = todayMatches;
     const insufficientTodayMatches = scope === "today" && todayMatches.length < 4;
@@ -2095,7 +2473,7 @@ export async function GET(req: Request) {
     // ------------------------------------------------------------------
     // POOL 2: WEEKEND POOL (Strictly Friday >= 17:00 WAT, Saturday, Sunday)
     // ------------------------------------------------------------------
-    const weekendMatches = allMatches.filter(isWeekendMatch);
+    const weekendMatches = allMatches.filter((m) => isWeekendMatch(m) && isMatchEligibleForNewSlip(m));
     // If weekend pool is under 16, include upcoming Monday early fixtures to reach enough matches (capped within 7 days)
     const candidateWeekend = weekendMatches.length >= 16
       ? weekendMatches
@@ -2103,7 +2481,7 @@ export async function GET(req: Request) {
           ...weekendMatches,
           ...allMatches.filter((m) => {
             const d = getMatchDateStr(m);
-            return d && d > weekendSunISO && d <= day7ISO;
+            return d && d > weekendSunISO && d <= day7ISO && isMatchEligibleForNewSlip(m);
           }),
         ];
 
@@ -2112,13 +2490,13 @@ export async function GET(req: Request) {
     // ------------------------------------------------------------------
     const sevenDayMatches = allMatches.filter((m) => {
       const d = getMatchDateStr(m);
-      return d && d >= mondayISO && d <= sundayISO;
+      return d && d >= mondayISO && d <= sundayISO && isMatchEligibleForNewSlip(m);
     });
     const candidate7Day = sevenDayMatches.length >= 12
       ? sevenDayMatches
       : allMatches.filter((m) => {
           const d = getMatchDateStr(m);
-          return d && d >= todayISO && d <= sundayISO;
+          return d && d >= todayISO && d <= sundayISO && isMatchEligibleForNewSlip(m);
         });
 
     // ------------------------------------------------------------------
@@ -2126,13 +2504,13 @@ export async function GET(req: Request) {
     // ------------------------------------------------------------------
     const fifteenDayMatches = allMatches.filter((m) => {
       const d = getMatchDateStr(m);
-      return d && d >= todayISO && d <= day15ISO;
+      return d && d >= todayISO && d <= day15ISO && isMatchEligibleForNewSlip(m);
     });
     const candidate15Day = fifteenDayMatches.length >= 14
       ? fifteenDayMatches
       : allMatches.filter((m) => {
           const d = getMatchDateStr(m);
-          return d && d >= todayISO && d <= day15ISO;
+          return d && d >= todayISO && d <= day15ISO && isMatchEligibleForNewSlip(m);
         });
 
     // ------------------------------------------------------------------
@@ -2141,19 +2519,19 @@ export async function GET(req: Request) {
     // ------------------------------------------------------------------
     const marathonMatches = allMatches.filter((m) => {
       const d = getMatchDateStr(m);
-      return d && d > day15ISO && d <= day30ISO;
+      return d && d > day15ISO && d <= day30ISO && isMatchEligibleForNewSlip(m);
     });
     const candidateMarathon = marathonMatches.length >= 14
       ? marathonMatches
       : allMatches.filter((m) => {
           const d = getMatchDateStr(m);
-          return d && d >= todayISO && d <= day30ISO;
+          return d && d >= todayISO && d <= day30ISO && isMatchEligibleForNewSlip(m);
         });
     const finalMarathonPool = candidateMarathon.length >= 14
       ? candidateMarathon
       : allMatches.filter((m) => {
           const d = getMatchDateStr(m);
-          return d && d >= todayISO && d <= day30ISO;
+          return d && d >= todayISO && d <= day30ISO && isMatchEligibleForNewSlip(m);
         });
 
     // ==================================================================
@@ -2181,42 +2559,46 @@ export async function GET(req: Request) {
     const jackpotUsageMap = new Map<string, number>();
     const jackpotMarketsMap = new Map<string, Set<string>>();
 
-    // 1. Weekend ₦1M Mega Jackpot (Friday >= 17:00 through Sunday)
+    // 1. Weekend 1,000x+ Mega Jackpot (Friday >= 17:00 through Sunday)
     const poolWeekend1000x = filterPoolByExcluded(candidateWeekend, `jackpot_weekend_1000x_${scope}_${todayISO}`, excludedMap);
-    const legsWeekend1000x = buildSlip(poolWeekend1000x, 1000.0, 1600.0, ["safe", "medium", "aggressive"], 14, 18, 2, weekendSunISO, jackpotUsageMap, 2, jackpotMarketsMap);
+    const legsWeekend1000x = buildSlip(poolWeekend1000x, 1000.0, 1600.0, ["safe", "medium", "aggressive"], 13, 17, 2, weekendSunISO, jackpotUsageMap, 2, jackpotMarketsMap);
     const oddsWeekend1000x = legsWeekend1000x.reduce((acc, leg) => acc * leg.odds, 1.0);
     const finalOddsWeekend1000x = Number(Math.max(1000.0, oddsWeekend1000x).toFixed(2));
-    const winWeekend1000x = Math.max(1000000, Math.round(1000 * finalOddsWeekend1000x));
+    const stakeWeekend1000x = getTieredStakeForOdds(finalOddsWeekend1000x);
+    const winWeekend1000x = Math.round(stakeWeekend1000x * finalOddsWeekend1000x);
     const confWeekend1000x = legsWeekend1000x.length > 0
       ? Math.round(legsWeekend1000x.reduce((acc, l) => acc + l.confidence, 0) / legsWeekend1000x.length)
       : 72;
 
-    // 2. 7-Day ₦2M Syndicate Acca (Monday to Sunday)
+    // 2. 7-Day 2,000x+ Syndicate Acca (Monday to Sunday)
     const pool7Day1000x = filterPoolByExcluded(candidate7Day, `jackpot_7day_1000x_${scope}_${todayISO}`, excludedMap);
-    const legs7Day1000x = buildSlip(pool7Day1000x, 2000.0, 2800.0, ["safe", "medium", "aggressive"], 16, 21, 2, sundayISO, jackpotUsageMap, 2, jackpotMarketsMap);
+    const legs7Day1000x = buildSlip(pool7Day1000x, 2000.0, 2800.0, ["safe", "medium", "aggressive"], 15, 19, 2, sundayISO, jackpotUsageMap, 2, jackpotMarketsMap);
     const odds7Day1000x = legs7Day1000x.reduce((acc, leg) => acc * leg.odds, 1.0);
     const finalOdds7Day1000x = Number(Math.max(2000.0, odds7Day1000x).toFixed(2));
-    const win7Day1000x = Math.max(2000000, Math.round(1000 * finalOdds7Day1000x));
+    const stake7Day1000x = getTieredStakeForOdds(finalOdds7Day1000x);
+    const win7Day1000x = Math.round(stake7Day1000x * finalOdds7Day1000x);
     const conf7Day1000x = legs7Day1000x.length > 0
       ? Math.round(legs7Day1000x.reduce((acc, l) => acc + l.confidence, 0) / legs7Day1000x.length)
       : 70;
 
-    // 3. 15-Day ₦3.5M Fortnight Builder (Next 15 days)
+    // 3. 15-Day 3,500x+ Fortnight Builder (Next 15 days)
     const pool15Day1000x = filterPoolByExcluded(candidate15Day, `jackpot_15day_1000x_${scope}_${todayISO}`, excludedMap);
-    const legs15Day1000x = buildSlip(pool15Day1000x, 3500.0, 4800.0, ["safe", "medium", "aggressive"], 18, 24, 3, day15ISO, jackpotUsageMap, 2, jackpotMarketsMap);
+    const legs15Day1000x = buildSlip(pool15Day1000x, 3500.0, 4800.0, ["safe", "medium", "aggressive"], 16, 21, 3, day15ISO, jackpotUsageMap, 2, jackpotMarketsMap);
     const odds15Day1000x = legs15Day1000x.reduce((acc, leg) => acc * leg.odds, 1.0);
     const finalOdds15Day1000x = Number(Math.max(3500.0, odds15Day1000x).toFixed(2));
-    const win15Day1000x = Math.max(3500000, Math.round(1000 * finalOdds15Day1000x));
+    const stake15Day1000x = getTieredStakeForOdds(finalOdds15Day1000x);
+    const win15Day1000x = Math.round(stake15Day1000x * finalOdds15Day1000x);
     const conf15Day1000x = legs15Day1000x.length > 0
       ? Math.round(legs15Day1000x.reduce((acc, l) => acc + l.confidence, 0) / legs15Day1000x.length)
       : 68;
 
-    // 4. 15+ Days ₦5M+ Ultra Marathon (16 to 30 days maximum calendar cap)
+    // 4. 15+ Days 5,000x+ Ultra Marathon (16 to 30 days maximum calendar cap)
     const poolMarathon1000x = filterPoolByExcluded(finalMarathonPool, `jackpot_marathon_1000x_${scope}_${todayISO}`, excludedMap);
-    const legsMarathon1000x = buildSlip(poolMarathon1000x, 5000.0, 12000.0, ["safe", "medium", "aggressive"], 22, 28, 3, day30ISO, jackpotUsageMap, 2, jackpotMarketsMap);
+    const legsMarathon1000x = buildSlip(poolMarathon1000x, 5000.0, 12000.0, ["safe", "medium", "aggressive"], 18, 23, 3, day30ISO, jackpotUsageMap, 2, jackpotMarketsMap);
     const oddsMarathon1000x = legsMarathon1000x.reduce((acc, leg) => acc * leg.odds, 1.0);
     const finalOddsMarathon1000x = Number(Math.max(5000.0, oddsMarathon1000x).toFixed(2));
-    const winMarathon1000x = Math.max(5000000, Math.round(1000 * finalOddsMarathon1000x));
+    const stakeMarathon1000x = getTieredStakeForOdds(finalOddsMarathon1000x);
+    const winMarathon1000x = Math.round(stakeMarathon1000x * finalOddsMarathon1000x);
     const confMarathon1000x = legsMarathon1000x.length > 0
       ? Math.round(legsMarathon1000x.reduce((acc, l) => acc + l.confidence, 0) / legsMarathon1000x.length)
       : 66;
@@ -2224,70 +2606,70 @@ export async function GET(req: Request) {
     const jackpotSlips: PresetSlip[] = [
       {
         id: "jackpot_weekend_1000x",
-        title: "Weekend ₦1,000,000 Mega Longshot",
+        title: "Weekend 1,000x+ Mega Longshot",
         badge: "WEEKEND 1,000x+",
-        tierTag: "₦1,000 → ₦1M+ JACKPOT",
+        tierTag: `₦${stakeWeekend1000x.toLocaleString()} STAKE → ₦${Math.round(winWeekend1000x / 1000).toLocaleString()}K+`,
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "1000+",
         combinedOdds: finalOddsWeekend1000x,
         matchesCount: legsWeekend1000x.length,
         confidence: confWeekend1000x,
-        stake: 1000,
+        stake: stakeWeekend1000x,
         potentialWin: winWeekend1000x,
         resetInfo: "Friday (>= 17:00 WAT) through Sunday 23:59 • Weekend Round",
-        description: "Fast-turnaround syndicate weekend accumulator. Strictly selects Friday evening, Saturday, and Sunday fixtures calibrated to turn ₦1,000 into ₦1,000,000+ before Monday.",
+        description: `Fast-turnaround syndicate weekend accumulator calibrated for bankroll-safe ₦${stakeWeekend1000x.toLocaleString()} stakes across Friday evening, Saturday, and Sunday fixtures.`,
         matches: canAccessPremiumTier ? legsWeekend1000x : [],
       },
       {
         id: "jackpot_7day_1000x",
-        title: "7-Day ₦2,000,000 Syndicate Acca",
+        title: "7-Day 2,000x+ Syndicate Acca",
         badge: "7-DAY 2,000x+",
-        tierTag: "₦1,000 → ₦2M+ JACKPOT",
+        tierTag: `₦${stake7Day1000x.toLocaleString()} STAKE → ₦${Math.round(win7Day1000x / 1000).toLocaleString()}K+`,
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "2000+",
         combinedOdds: finalOdds7Day1000x,
         matchesCount: legs7Day1000x.length,
         confidence: conf7Day1000x,
-        stake: 1000,
+        stake: stake7Day1000x,
         potentialWin: win7Day1000x,
         resetInfo: `Runs Mon (${mondayISO}) – Sun (${sundayISO}) • Resets Monday 00:00`,
-        description: "Full-week algorithmic jackpot covering domestic league rounds and midweek fixtures. Engineered for compounding capital across Monday to Sunday targeting 2,000x+ returns.",
+        description: `Full-week algorithmic accumulator spanning domestic league and midweek fixtures at a disciplined ₦${stake7Day1000x.toLocaleString()} micro-stake targeting 2,000x+ returns.`,
         matches: canAccessPremiumTier ? legs7Day1000x : [],
       },
       {
         id: "jackpot_15day_1000x",
-        title: "15-Day ₦3,500,000 Fortnight Builder",
+        title: "15-Day 3,500x+ Fortnight Builder",
         badge: "15-DAY 3,500x+",
-        tierTag: "₦1,000 → ₦3.5M+ JACKPOT",
+        tierTag: `₦${stake15Day1000x.toLocaleString()} STAKE → ₦${Math.round(win15Day1000x / 1000).toLocaleString()}K+`,
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "3500+",
         combinedOdds: finalOdds15Day1000x,
         matchesCount: legs15Day1000x.length,
         confidence: conf15Day1000x,
-        stake: 1000,
+        stake: stake15Day1000x,
         potentialWin: win15Day1000x,
         resetInfo: `Next 15-Day Forward Schedule (${todayISO} – ${day15ISO})`,
-        description: "Fortnightly compounding accumulator. Staggers conservative mathematical banker plays across 15 days of league, cup, and European ties targeting 3,500x+ returns.",
+        description: `Fortnightly compounding accumulator pairing conservative multi-signal consensus legs with a disciplined ₦${stake15Day1000x.toLocaleString()} stake targeting 3,500x+ returns.`,
         matches: canAccessPremiumTier ? legs15Day1000x : [],
       },
       {
         id: "jackpot_marathon_1000x",
-        title: "15+ Days ₦5,000,000+ Ultra Marathon",
+        title: "15+ Days 5,000x+ Ultra Marathon",
         badge: "15+ DAYS 5,000x+",
-        tierTag: "₦1,000 → ₦5M+ JACKPOT",
+        tierTag: `₦${stakeMarathon1000x.toLocaleString()} STAKE → ₦${Math.round(winMarathon1000x / 1000).toLocaleString()}K+`,
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "5000+",
         combinedOdds: finalOddsMarathon1000x,
         matchesCount: legsMarathon1000x.length,
         confidence: confMarathon1000x,
-        stake: 1000,
+        stake: stakeMarathon1000x,
         potentialWin: winMarathon1000x,
         resetInfo: `Forward Calendar Schedule (${day15ISO} – ${day30ISO}) • Capped at Next 30 Days Top`,
-        description: "Deep forward fixture accumulator for patient investors. Strictly capped within the next 30 days schedule with compounding returns of 5,000x+ to 10,000x+.",
+        description: `Deep forward schedule lottery slip using a low-risk ₦${stakeMarathon1000x.toLocaleString()} micro-stake within a strict 30-day window targeting 5,000x+ payouts.`,
         matches: canAccessPremiumTier ? legsMarathon1000x : [],
       },
     ];
@@ -2295,7 +2677,6 @@ export async function GET(req: Request) {
     // ==================================================================
     // SECTION B: STANDARD ODDS TIERS (2+, 3+, 5+, 10+)
     // Uses standardUsageMap to eliminate cross-slip contamination
-    // (no single match can appear in more than 2 preset slips per day)
     // ==================================================================
     const activePool = scope === "weekend" ? candidateWeekend : candidateToday;
     const standardUsageMap = new Map<string, number>();
@@ -2303,28 +2684,33 @@ export async function GET(req: Request) {
 
     const pool2x = filterPoolByExcluded(activePool, `banker_2x_${scope}_${todayISO}`, excludedMap);
     const legs2x = buildSlip(pool2x, 2.0, 2.45, ["safe"], 2, 3, 2, undefined, standardUsageMap, 2, standardMarketsMap);
-    const odds2x = legs2x.reduce((acc, leg) => acc * leg.odds, 1.0);
+    const odds2x = Number(legs2x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
+    const stake2x = getTieredStakeForOdds(odds2x);
     const conf2x = legs2x.length > 0 ? Math.round(legs2x.reduce((acc, l) => acc + l.confidence, 0) / legs2x.length) : 84;
 
     const pool3x = filterPoolByExcluded(activePool, `value_3x_${scope}_${todayISO}`, excludedMap);
     const legs3x = buildSlip(pool3x, 3.0, 3.85, ["safe", "medium"], 3, 4, 2, undefined, standardUsageMap, 2, standardMarketsMap);
-    const odds3x = legs3x.reduce((acc, leg) => acc * leg.odds, 1.0);
+    const odds3x = Number(legs3x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
+    const stake3x = getTieredStakeForOdds(odds3x);
     const conf3x = legs3x.length > 0 ? Math.round(legs3x.reduce((acc, l) => acc + l.confidence, 0) / legs3x.length) : 74;
 
     const pool5x = filterPoolByExcluded(activePool, `multi_5x_${scope}_${todayISO}`, excludedMap);
     const legs5x = buildSlip(pool5x, 5.0, 6.75, ["safe", "medium", "aggressive"], 4, 6, 2, undefined, standardUsageMap, 2, standardMarketsMap);
-    const odds5x = legs5x.reduce((acc, leg) => acc * leg.odds, 1.0);
+    const odds5x = Number(legs5x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
+    const stake5x = getTieredStakeForOdds(odds5x);
     const conf5x = legs5x.length > 0 ? Math.round(legs5x.reduce((acc, l) => acc + l.confidence, 0) / legs5x.length) : 58;
 
     const pool10x = filterPoolByExcluded(activePool, `mega_10x_${scope}_${todayISO}`, excludedMap);
-    const legs10x = buildSlip(pool10x, 10.0, 14.50, ["safe", "medium", "aggressive"], 6, 9, 2, undefined, standardUsageMap, 2, standardMarketsMap);
-    const odds10x = legs10x.reduce((acc, leg) => acc * leg.odds, 1.0);
+    const legs10x = buildSlip(pool10x, 10.0, 14.50, ["safe", "medium", "aggressive"], 6, 8, 2, undefined, standardUsageMap, 2, standardMarketsMap);
+    const odds10x = Number(legs10x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
+    const stake10x = getTieredStakeForOdds(odds10x);
     const conf10x = legs10x.length > 0 ? Math.round(legs10x.reduce((acc, l) => acc + l.confidence, 0) / legs10x.length) : 45;
 
     // Dedicated Today Odds-Free Statistical Top 5-15 Slip (strictly todayMatches, ignores missing bookie odds)
     const poolTop15 = filterPoolByExcluded(todayMatches, `today_top_picks_15_${scope}_${todayISO}`, excludedMap);
     const legsTodayTop15 = scope === "today" ? buildOddsFreeTopSlip(poolTop15, 15, 65) : [];
-    const oddsTodayTop15 = legsTodayTop15.reduce((acc, leg) => acc * (leg.odds > 1 ? leg.odds : 1.0), 1.0);
+    const oddsTodayTop15 = Number(legsTodayTop15.reduce((acc, leg) => acc * (leg.odds > 1 ? leg.odds : 1.0), 1.0).toFixed(2));
+    const stakeTodayTop15 = getTieredStakeForOdds(oddsTodayTop15);
     const confTodayTop15 = legsTodayTop15.length > 0
       ? Math.round(legsTodayTop15.reduce((acc, l) => acc + l.confidence, 0) / legsTodayTop15.length)
       : 75;
@@ -2338,9 +2724,11 @@ export async function GET(req: Request) {
         minTierRequired: "silver",
         isLocked: !canAccessSilverTier,
         targetOdds: "2+",
-        combinedOdds: Number(odds2x.toFixed(2)),
+        combinedOdds: odds2x,
         matchesCount: legs2x.length,
         confidence: conf2x,
+        stake: stake2x,
+        potentialWin: Math.round(stake2x * (odds2x > 1 ? odds2x : 1)),
         description: "Highest probability mathematical banker selections. Designed for conservative capital compounding.",
         matches: canAccessSilverTier ? legs2x : [],
       },
@@ -2352,9 +2740,11 @@ export async function GET(req: Request) {
         minTierRequired: "silver",
         isLocked: !canAccessSilverTier,
         targetOdds: "3+",
-        combinedOdds: Number(odds3x.toFixed(2)),
+        combinedOdds: odds3x,
         matchesCount: legs3x.length,
         confidence: conf3x,
+        stake: stake3x,
+        potentialWin: Math.round(stake3x * (odds3x > 1 ? odds3x : 1)),
         description: "Calibrated 3-way high-conviction value plays with substantial positive market expectancy.",
         matches: canAccessSilverTier ? legs3x : [],
       },
@@ -2366,9 +2756,11 @@ export async function GET(req: Request) {
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "5+",
-        combinedOdds: Number(odds5x.toFixed(2)),
+        combinedOdds: odds5x,
         matchesCount: legs5x.length,
         confidence: conf5x,
+        stake: stake5x,
+        potentialWin: Math.round(stake5x * (odds5x > 1 ? odds5x : 1)),
         description: "Diversified 4 to 6-leg multiplier targeting asymmetric bookmaker pricing errors.",
         matches: canAccessPremiumTier ? legs5x : [],
       },
@@ -2380,10 +2772,12 @@ export async function GET(req: Request) {
         minTierRequired: "premium",
         isLocked: !canAccessPremiumTier,
         targetOdds: "10+",
-        combinedOdds: Number(odds10x.toFixed(2)),
+        combinedOdds: odds10x,
         matchesCount: legs10x.length,
         confidence: conf10x,
-        description: "Elite 6 to 9-match syndicate slip spanning Europe's top leagues with high-return potential.",
+        stake: stake10x,
+        potentialWin: Math.round(stake10x * (odds10x > 1 ? odds10x : 1)),
+        description: "Elite 6 to 8-match syndicate slip spanning Europe's top leagues with high-return potential.",
         matches: canAccessPremiumTier ? legs10x : [],
       },
       ...(scope === "today"
@@ -2397,9 +2791,11 @@ export async function GET(req: Request) {
               isLocked: !canAccessSilverTier,
               targetOdds: "STATS",
               isOddsFree: true,
-              combinedOdds: Number(oddsTodayTop15.toFixed(2)),
+              combinedOdds: oddsTodayTop15,
               matchesCount: legsTodayTop15.length,
               confidence: confTodayTop15,
+              stake: stakeTodayTop15,
+              potentialWin: Math.round(stakeTodayTop15 * (oddsTodayTop15 > 1 ? oddsTodayTop15 : 1)),
               description:
                 "Selects the top 5–15 statistically strongest matches of today using Poisson xG, table positions, motivation, form, H2H, and major league priority — regardless of market odds availability.",
               matches: canAccessSilverTier ? legsTodayTop15 : [],
@@ -2634,9 +3030,9 @@ export async function POST(req: Request) {
           (targetKey && normalizeExcludedKey(legs[i].match) === targetKey);
         if (!isTarget) continue;
 
-        if (forceStatus && ["won", "lost", "pending"].includes(String(forceStatus))) {
+        if (forceStatus && ["won", "lost", "pending", "postponed"].includes(String(forceStatus))) {
           legs[i].status = forceStatus;
-          if (forceStatus === "pending") legs[i].ftScore = null;
+          if (forceStatus === "pending" || forceStatus === "postponed") legs[i].ftScore = null;
           else if (normalizedScore) legs[i].ftScore = normalizedScore;
         } else if (normalizedScore) {
           legs[i].ftScore = normalizedScore;
@@ -2651,16 +3047,40 @@ export async function POST(req: Request) {
       }
 
       const anyLost = legs.some((l) => l.status === "lost");
-      const allWon = legs.length > 0 && legs.every((l) => l.status === "won");
-      const newStatus = anyLost ? "lost" : allWon ? "won" : "pending";
+      const anyPending = legs.some((l) => !l.status || l.status === "pending");
+      const wonCount = legs.filter((l) => l.status === "won").length;
+      const postponedCount = legs.filter((l) => l.status === "postponed").length;
+      const newStatus: "pending" | "won" | "lost" | "postponed" = anyLost
+        ? "lost"
+        : !anyPending && wonCount > 0
+        ? "won"
+        : !anyPending && postponedCount === legs.length && legs.length > 0
+        ? "postponed"
+        : "pending";
       const settledDateVal =
         newStatus !== "pending"
           ? (slipRow.settled_date ? toSafeDateISO(slipRow.settled_date) : getLagosDateISO(0))
           : null;
 
+      const activeLegsOdds = Number(
+        legs
+          .filter((l) => l.status !== "postponed")
+          .reduce((acc, l) => acc * (Number(l.odds || 0) > 1 ? Number(l.odds) : 1.0), 1.0)
+          .toFixed(2)
+      );
+      const effectiveCombinedOdds =
+        postponedCount > 0 && Number(slipRow.combined_odds || 0) > 1.05
+          ? activeLegsOdds
+          : Number(slipRow.combined_odds || activeLegsOdds);
+      const effectiveStake = resolveSlipStake(effectiveCombinedOdds, slipRow.stake);
+      const effectivePotentialWin = Math.round(effectiveStake * (effectiveCombinedOdds > 1 ? effectiveCombinedOdds : 1));
+
       await sql`
         UPDATE curated_multi_bet_history
         SET matches = ${JSON.stringify(legs)},
+            combined_odds = ${effectiveCombinedOdds},
+            stake = ${effectiveStake},
+            potential_win = ${effectivePotentialWin},
             status = ${newStatus},
             settled_date = ${settledDateVal},
             updated_at = NOW()
@@ -2744,13 +3164,26 @@ export async function POST(req: Request) {
         });
       }
 
-      const newOdds = Number(remaining.reduce((acc, l) => acc * Number(l.odds || 1), 1).toFixed(2));
+      const newOdds = Number(
+        remaining
+          .filter((l) => l.status !== "postponed")
+          .reduce((acc, l) => acc * (Number(l.odds || 0) > 1 ? Number(l.odds) : 1), 1)
+          .toFixed(2)
+      );
       const newConf = Math.round(remaining.reduce((acc, l) => acc + Number(l.confidence || 70), 0) / remaining.length);
-      const newPotentialWin = Math.round(rowStake * newOdds);
+      rowStake = resolveSlipStake(newOdds, slipRow?.stake ?? stake);
+      const newPotentialWin = Math.round(rowStake * (newOdds > 1 ? newOdds : 1));
 
       const anyLost = remaining.some((l) => l.status === "lost");
-      const allWon = remaining.length > 0 && remaining.every((l) => l.status === "won");
-      const newStatus = anyLost ? "lost" : allWon ? "won" : "pending";
+      const anyPending = remaining.some((l) => !l.status || l.status === "pending");
+      const wonRem = remaining.filter((l) => l.status === "won").length;
+      const newStatus = anyLost
+        ? "lost"
+        : !anyPending && wonRem > 0
+        ? "won"
+        : !anyPending && remaining.every((l) => l.status === "postponed")
+        ? "postponed"
+        : "pending";
       const settledDateVal =
         newStatus !== "pending"
           ? (slipRow?.settled_date ? toSafeDateISO(slipRow.settled_date) : getLagosDateISO(0))
@@ -2764,6 +3197,7 @@ export async function POST(req: Request) {
           UPDATE curated_multi_bet_history
           SET matches = ${JSON.stringify(remaining)},
               combined_odds = ${newOdds},
+              stake = ${rowStake},
               confidence = ${newConf},
               potential_win = ${newPotentialWin},
               status = ${newStatus},
@@ -2802,7 +3236,7 @@ export async function POST(req: Request) {
 
       // Retrieve slip legs either from DB or direct payload
       let legs: PresetLeg[] = [];
-      let totalOdds = Number(combinedOdds || 2.0);
+      let totalOdds = Number(combinedOdds || 0);
 
       const [slipRow] = await sql`
         SELECT * FROM curated_multi_bet_history WHERE id = ${slipId} LIMIT 1
@@ -2819,12 +3253,20 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "Slip matches not found to track." }, { status: 404 });
       }
 
-      const ticketStake = Number(stake || 1000);
+      if (!totalOdds || totalOdds <= 1) {
+        const activeLegsProduct = legs
+          .filter((l) => l.status !== "postponed")
+          .reduce((acc, l) => acc * (Number(l.odds || 0) > 1 ? Number(l.odds) : 1.0), 1.0);
+        totalOdds = Number(activeLegsProduct.toFixed(2));
+      }
+
+      const ticketStake = resolveSlipStake(totalOdds, slipRow?.stake ?? stake);
       const ticketCode = `CURATED-${Date.now().toString(36).toUpperCase()}`;
 
       // Insert legs into user_performance_tracking
       for (const leg of legs) {
         const predictionLabel = `${leg.selectedMarket} - ${leg.selectedOption}`;
+        const legOdds = Number(leg.odds || 0) > 1 ? Number(leg.odds) : 1.0;
         await sql`
           INSERT INTO user_performance_tracking (
             user_id,
@@ -2849,7 +3291,7 @@ export async function POST(req: Request) {
             false,
             ${totalOdds},
             ${ticketStake},
-            ${Number(leg.odds || 1.5)}
+            ${legOdds}
           )
         `;
       }

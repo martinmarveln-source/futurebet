@@ -65,6 +65,7 @@ interface TeamMatchupProps {
   ftScore?: string | null;
   wonStatus?: boolean | null;
   kickoffPassed?: boolean;
+  isPostponed?: boolean;
   isSystemMatch?: boolean;
   darkMode?: boolean;
 }
@@ -80,6 +81,7 @@ export const TeamMatchup = memo(function TeamMatchup({
   ftScore,
   wonStatus,
   kickoffPassed = false,
+  isPostponed = false,
   isSystemMatch = false,
   darkMode = true,
 }: TeamMatchupProps) {
@@ -176,7 +178,19 @@ export const TeamMatchup = memo(function TeamMatchup({
               >
                 VS
               </div>
-              {matchTime ? (
+              {isPostponed ? (
+                <span
+                  className={cn(
+                    "text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md border",
+                    darkMode
+                      ? "bg-slate-500/20 border-slate-500/30 text-slate-300"
+                      : "bg-slate-200 border-slate-300 text-slate-700"
+                  )}
+                  title="No official score recorded 48+ hours after kickoff"
+                >
+                  Postponed
+                </span>
+              ) : matchTime ? (
                 <span
                   className={cn(
                     "text-[10px] font-bold tabular-nums px-2 py-0.5 rounded-md border flex items-center gap-1 select-none",

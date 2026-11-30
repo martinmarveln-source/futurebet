@@ -36,6 +36,7 @@ import {
 import { toast } from "sonner";
 import useBetslipStore from "@/store/betslipStore";
 import { formatSlipLeague, formatSlipMarketLabel, formatNaira } from "@/utils/matchUtils";
+import { getTieredStakeForOdds, resolveSlipStake } from "@/utils/slipRules";
 import { SlipCardModal } from "./SlipCardModal";
 import BookingCodeModal from "./BookingCodeModal";
 import UpgradeButton from "./UpgradeButton";
@@ -101,7 +102,7 @@ export default function MultiBetHub({
 }: MultiBetHubProps) {
   const [activeTab, setActiveTab] = useState<"live" | "tracker">("live");
   const [scope, setScope] = useState<"today" | "weekend" | "jackpot">("today");
-  const [trackerFilter, setTrackerFilter] = useState<"all" | "won" | "lost" | "pending">("all");
+  const [trackerFilter, setTrackerFilter] = useState<"all" | "won" | "lost" | "pending" | "postponed">("all");
   const [selectedDate, setSelectedDate] = useState<string>("latest");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [cardModalSlip, setCardModalSlip] = useState<any | null>(null);
@@ -244,7 +245,7 @@ export default function MultiBetHub({
           slipId: sid,
           matchNames,
           matches: slip.matches,
-          stake: slip.stake || 1000,
+          stake: resolveSlipStake(slip.combinedOdds || 0, slip.stake),
         }),
       });
       const result = await res.json();
@@ -275,7 +276,7 @@ export default function MultiBetHub({
           action: "remove_match_from_slip",
           slipId: hSlip.id,
           matchName: legMatch,
-          stake: hSlip.stake || 1000,
+          stake: resolveSlipStake(hSlip.combinedOdds || 0, hSlip.stake),
         }),
       });
       const result = await res.json();
@@ -470,7 +471,7 @@ export default function MultiBetHub({
           body: JSON.stringify({
             action: "track_personal",
             slipId: slip.id,
-            stake: slip.stake || 1000,
+            stake: resolveSlipStake(slip.combinedOdds || 0, slip.stake),
             matches: slip.matches,
             combinedOdds: slip.combinedOdds,
             title: slip.title,
@@ -562,12 +563,14 @@ export default function MultiBetHub({
       const won = items.filter((x) => x.status === "won").length;
       const lost = items.filter((x) => x.status === "lost").length;
       const pending = items.filter((x) => x.status === "pending" || !x.status).length;
+      const postponed = items.filter((x) => x.status === "postponed").length;
       return {
         dateKey,
         items,
         won,
         lost,
         pending,
+        postponed,
       };
     });
   }, [filteredHistory]);
@@ -963,27 +966,41 @@ export default function MultiBetHub({
                           </span>
                         </div>
 
-                        {/* Jackpot Stake / Win Banner */}
-                        {isSpecialJackpot && (
-                          <div className="mt-3 p-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <Coins size={16} className="text-amber-400 shrink-0" />
-                              <div className="text-xs">
-                                <span className="text-slate-400">Target Stake: </span>
-                                <span className="font-bold text-white">₦1,000</span>
-                                <span className="text-slate-400"> → Potential Win: </span>
-                                <span className="font-black text-amber-300">
-                                  {formatNaira(slip.potentialWin || 1000000)}
-                                </span>
+                        {/* Tiered Stake / Potential Win Banner */}
+                        {!isOddsFreeSlip && (() => {
+                          const slipStakeVal = resolveSlipStake(slip.combinedOdds || 0, slip.stake);
+                          const slipPayoutVal = Number(slip.potentialWin || Math.round(slipStakeVal * Number(slip.combinedOdds || 1)));
+                          return isSpecialJackpot ? (
+                            <div className="mt-3 p-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Coins size={16} className="text-amber-400 shrink-0" />
+                                <div className="text-xs">
+                                  <span className="text-slate-400">Target Stake: </span>
+                                  <span className="font-bold text-white">{formatNaira(slipStakeVal)}</span>
+                                  <span className="text-slate-400"> → Potential Win: </span>
+                                  <span className="font-black text-amber-300">
+                                    {formatNaira(slipPayoutVal)}
+                                  </span>
+                                </div>
                               </div>
+                              {slip.resetInfo && (
+                                <div className="text-[10px] font-bold text-amber-400/90 tracking-wide">
+                                  {slip.resetInfo}
+                                </div>
+                              )}
                             </div>
-                            {slip.resetInfo && (
-                              <div className="text-[10px] font-bold text-amber-400/90 tracking-wide">
-                                {slip.resetInfo}
-                              </div>
-                            )}
-                          </div>
-                        )}
+                          ) : (
+                            <div className={cn(
+                              "mt-2 inline-flex items-center gap-2 px-2.5 py-1 rounded-xl text-[11px] font-bold border",
+                              darkMode ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-300" : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                            )}>
+                              <Coins size={12} className="shrink-0" />
+                              <span>Suggested Stake: {formatNaira(slipStakeVal)}</span>
+                              <span className="opacity-70">→</span>
+                              <span>Est. Return: {formatNaira(slipPayoutVal)}</span>
+                            </div>
+                          );
+                        })()}
 
                         <p
                           className={cn(
@@ -1437,8 +1454,8 @@ export default function MultiBetHub({
 
                   <div className="flex items-center gap-2.5 flex-wrap">
                     {/* Filter Pills */}
-                    <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white/5 border border-white/10">
-                      {(["all", "won", "lost", "pending"] as const).map((st) => (
+                    <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white/5 border border-white/10 flex-wrap">
+                      {(["all", "won", "lost", "pending", "postponed"] as const).map((st) => (
                         <button
                           key={st}
                           type="button"
@@ -1732,6 +1749,12 @@ export default function MultiBetHub({
                               <span>{group.pending} IN-PLAY</span>
                             </span>
                           )}
+                          {group.postponed > 0 && (
+                            <span className="px-2.5 py-1 rounded-xl text-[10px] font-black uppercase tracking-wider bg-slate-500/20 text-slate-300 border border-slate-500/30 flex items-center gap-1 shadow-sm">
+                              <Clock size={12} />
+                              <span>{group.postponed} POSTPONED</span>
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -1740,7 +1763,11 @@ export default function MultiBetHub({
                         {group.items.map((hSlip: any) => {
                           const isWon = hSlip.status === "won";
                           const isLost = hSlip.status === "lost";
-                          const isPending = hSlip.status === "pending";
+                          const isPostponedSlip = hSlip.status === "postponed";
+                          const resolvedHistStake = resolveSlipStake(hSlip.combinedOdds || 0, hSlip.stake);
+                          const resolvedHistPayout = Number(
+                            hSlip.potentialWin || Math.round(resolvedHistStake * Math.max(1, Number(hSlip.combinedOdds || 1)))
+                          );
 
                           return (
                             <div
@@ -1755,6 +1782,10 @@ export default function MultiBetHub({
                                   ? darkMode
                                     ? "bg-slate-900/70 border-rose-500/25"
                                     : "bg-white border-rose-200"
+                                  : isPostponedSlip
+                                  ? darkMode
+                                    ? "bg-slate-900/75 border-slate-500/30"
+                                    : "bg-white border-slate-300"
                                   : darkMode
                                   ? "bg-slate-900/80 border-amber-500/30"
                                   : "bg-white border-amber-200"
@@ -1771,6 +1802,8 @@ export default function MultiBetHub({
                                           ? "bg-emerald-500 text-slate-950 font-black"
                                           : isLost
                                           ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                                          : isPostponedSlip
+                                          ? "bg-slate-500/25 text-slate-300 border border-slate-500/40"
                                           : "bg-amber-500/20 text-amber-300 border border-amber-500/40"
                                       )}
                                     >
@@ -1783,6 +1816,11 @@ export default function MultiBetHub({
                                         <>
                                           <XCircle size={13} />
                                           <span>LOST</span>
+                                        </>
+                                      ) : isPostponedSlip ? (
+                                        <>
+                                          <Clock size={13} />
+                                          <span>POSTPONED</span>
                                         </>
                                       ) : (
                                         <>
@@ -1810,9 +1848,9 @@ export default function MultiBetHub({
                                     {hSlip.title}
                                   </h4>
                                   <div className="text-xs text-slate-400 font-medium">
-                                    {hSlip.matches?.length || 0} Selections • ₦{formatNaira(hSlip.stake || 1000)} Stake →{" "}
+                                    {hSlip.matches?.length || 0} Selections • {formatNaira(resolvedHistStake)} Stake →{" "}
                                     <span className={isWon ? "text-emerald-400 font-bold" : "text-slate-300"}>
-                                      ₦{formatNaira(hSlip.potentialWin || 1000)} Payout
+                                      {formatNaira(resolvedHistPayout)} Payout
                                     </span>
                                   </div>
                                 </div>
@@ -1822,7 +1860,7 @@ export default function MultiBetHub({
                                   {hSlip.matches?.map((leg: any, idx: number) => {
                                     const legWon = leg.status === "won";
                                     const legLost = leg.status === "lost";
-                                    const legPending = leg.status === "pending" || !leg.status;
+                                    const legPostponed = leg.status === "postponed";
 
                                     return (
                                       <div
@@ -1837,6 +1875,10 @@ export default function MultiBetHub({
                                             ? darkMode
                                               ? "bg-rose-950/20 border-rose-500/20"
                                               : "bg-rose-50/50 border-rose-200"
+                                            : legPostponed
+                                            ? darkMode
+                                              ? "bg-slate-800/40 border-slate-500/25 opacity-80"
+                                              : "bg-slate-100 border-slate-300 opacity-85"
                                             : darkMode
                                             ? "bg-white/[0.02] border-white/5"
                                             : "bg-slate-50 border-slate-200"
@@ -1856,6 +1898,16 @@ export default function MultiBetHub({
                                           </div>
                                           <div className="text-[10px] text-slate-400 truncate flex items-center gap-1.5 flex-wrap">
                                             <span>{leg.league}</span>
+                                            {legPostponed && (
+                                              <span
+                                                className={cn(
+                                                  "px-1.5 py-0.2 rounded font-black uppercase tracking-wider",
+                                                  darkMode ? "bg-slate-500/25 text-slate-300" : "bg-slate-200 text-slate-700"
+                                                )}
+                                              >
+                                                Postponed (1.00x)
+                                              </span>
+                                            )}
                                             {leg.ftScore && (
                                               <span
                                                 className={cn(
@@ -1965,6 +2017,8 @@ export default function MultiBetHub({
                                               <CheckCircle2 size={16} className="text-emerald-400" />
                                             ) : legLost ? (
                                               <XCircle size={16} className="text-rose-400" />
+                                            ) : legPostponed ? (
+                                              <Clock size={16} className="text-slate-400" />
                                             ) : (
                                               <Clock size={16} className="text-amber-400" />
                                             )}
@@ -2073,7 +2127,7 @@ export default function MultiBetHub({
           matches={bookingModalSlip.matches || []}
           slipId={bookingModalSlip.slipId || bookingModalSlip.id}
           slipTitle={bookingModalSlip.title || "FutureBet Curated Multi-Bet"}
-          stake={bookingModalSlip.stake || 1000}
+          stake={resolveSlipStake(bookingModalSlip.combinedOdds || 0, bookingModalSlip.stake)}
           userTier={userTier}
           darkMode={darkMode}
           onCodeUpdated={() => {

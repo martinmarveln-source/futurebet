@@ -663,3 +663,11 @@ export async function syncMissedScoresFromSheet(
   const res = await applyMissedScoresToDb(sql, rows);
   return { ok: true, ...res };
 }
+
+export {
+  OVERDUE_POSTPONED_HOURS,
+  getTieredStakeForOdds,
+  resolveSlipStake,
+  parseMatchKickoffMs,
+  isMatchOverduePostponed,
+} from "../utils/slipRules";

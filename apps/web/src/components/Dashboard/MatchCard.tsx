@@ -31,6 +31,7 @@ import useUser from "@/utils/useUser";
 import { useQuery } from "@tanstack/react-query";
 import useBetslipStore from "@/store/betslipStore";
 import { marketProb } from "@/utils/matchUtils";
+import { isMatchOverduePostponed } from "@/utils/slipRules";
 import MatchCardHeader from "./MatchCard/MatchCardHeader";
 import TeamMatchup from "./MatchCard/TeamMatchup";
 import InteractiveOddsStrip from "./MatchCard/InteractiveOddsStrip";
@@ -2119,6 +2120,7 @@ export default function MatchCard({
   const actualMarket = recommended ? recommended.market : (marketText || "");
   const actualSelection = recommended ? recommended.option : (pickText || "");
   const wonStatus = checkIfPickWon(globalFtScore, actualMarket, actualSelection);
+  const isPostponed = !globalFtScore && isMatchOverduePostponed(match?.date, match?.time, 48);
 
   return (
     <>
@@ -2174,6 +2176,7 @@ export default function MatchCard({
             ftScore={globalFtScore}
             wonStatus={wonStatus}
             kickoffPassed={kickoffPassed}
+            isPostponed={isPostponed}
             isSystemMatch={isSystemMatch}
             darkMode={darkMode}
           />
@@ -2235,6 +2238,19 @@ export default function MatchCard({
                         >
                           <X size={10} strokeWidth={3} />
                           Lost {globalFtScore ? `(${globalFtScore})` : ""}
+                        </div>
+                      ) : isPostponed ? (
+                        <div
+                          className={cn(
+                            "px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-widest flex items-center gap-1",
+                            darkMode
+                              ? "bg-slate-500/20 text-slate-300 border border-slate-500/30"
+                              : "bg-slate-200 text-slate-700"
+                          )}
+                          title="Match has no official outcome 48+ hours after kickoff"
+                        >
+                          <Timer size={10} strokeWidth={3} />
+                          Postponed
                         </div>
                       ) : kickoffPassed && wonStatus === null ? (
                         <div

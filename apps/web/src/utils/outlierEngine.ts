@@ -50,7 +50,13 @@ function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
 }
 
-function parseFormPoints(formRaw: unknown, recentRaw?: unknown): { points: number; count: number; losses: number } {
+function parseFormPoints(formRaw: unknown, recentRaw?: unknown): {
+  points: number;
+  count: number;
+  losses: number;
+  avgRecentGoals: number;
+  recentHighScoringRate: number;
+} {
   const wdl = String(formRaw || "")
     .toUpperCase()
     .replace(/[^WDL]/g, "")
@@ -70,7 +76,30 @@ function parseFormPoints(formRaw: unknown, recentRaw?: unknown): { points: numbe
     else if (ch === "L") losses += 1;
   }
 
-  return { points, count: chars.length, losses };
+  let goalSum = 0;
+  let scoreCount = 0;
+  let over25Count = 0;
+  const recentStr = String(recentRaw || "");
+  if (recentStr) {
+    const scoreTokens = recentStr.match(/\b(\d+)\s*[:\-]\s*(\d+)\b/g) || [];
+    for (const tok of scoreTokens.slice(0, 5)) {
+      const m = tok.match(/^(\d+)\s*[:\-]\s*(\d+)$/);
+      if (m) {
+        const tot = Number(m[1]) + Number(m[2]);
+        goalSum += tot;
+        if (tot >= 3) over25Count += 1;
+        scoreCount += 1;
+      }
+    }
+  }
+
+  return {
+    points,
+    count: chars.length,
+    losses,
+    avgRecentGoals: scoreCount > 0 ? goalSum / scoreCount : 0,
+    recentHighScoringRate: scoreCount > 0 ? (over25Count / scoreCount) * 100 : 0,
+  };
 }
 
 function parseTablePair(match: any): { homePos: number | null; awayPos: number | null } {
@@ -224,13 +253,23 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
     tags.push("Away Clean-Sheet Lock Outlier");
   }
 
-  // 5. Goal-Environment Outliers (Shootout vs Ultra-Defensive Lock)
+  // 5. Goal-Environment Outliers (Shootout vs Ultra-Defensive Lock & Recent Scorelines)
+  const combinedRecentGoals =
+    homeForm.avgRecentGoals > 0 && awayForm.avgRecentGoals > 0
+      ? (homeForm.avgRecentGoals + awayForm.avgRecentGoals) / 2
+      : homeForm.avgRecentGoals || awayForm.avgRecentGoals || 0;
+
   if (avgGoals >= 3.1 && hOv2 >= 68 && aOv2 >= 68) {
     overProbBoost += 6;
     bttsYesBoost += 4;
+    underProbBoost -= 6;
     chanceBoost += 3;
     ratingBoost += 2;
     tags.push(`Shootout Outlier (${avgGoals.toFixed(2)} avg g)`);
+  } else if (combinedRecentGoals >= 3.1 && (homeForm.recentHighScoringRate >= 60 || awayForm.recentHighScoringRate >= 60)) {
+    overProbBoost += 4;
+    underProbBoost -= 5;
+    tags.push(`Recent Goal Surge (${combinedRecentGoals.toFixed(1)} avg g)`);
   } else if (avgGoals > 0 && avgGoals <= 1.85 && (hcs + acs) / 2 >= 42 && (hfts + afts) / 2 >= 36) {
     underProbBoost += 6;
     bttsNoBoost += 5.5;
@@ -242,8 +281,18 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   if (hBtts >= 68 && aBtts >= 68 && hfts <= 18 && afts <= 18) {
     bttsYesBoost += 5.5;
     overProbBoost += 3;
+    underProbBoost -= 4;
     chanceBoost += 2.5;
     tags.push("Symmetric BTTS Outlier");
+  }
+
+  const isUnderGoalTrap =
+    avgGoals >= 2.35 ||
+    (hOv2 >= 56 && aOv2 >= 56) ||
+    combinedRecentGoals >= 2.85 ||
+    (h2hGP >= 3 && h2hOV >= 65);
+  if (isUnderGoalTrap) {
+    underProbBoost -= 5;
   }
 
   // 6. H2H Dominance Outliers (min 3 H2H fixtures)
@@ -266,7 +315,7 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
     }
   }
 
-  // 7. Bookmaker Mispricing Outlier (+EV divergence)
+  // 7. Bookmaker Mispricing Outlier (+EV divergence, capped against model overconfidence)
   const evChecks = [
     { prob: homeWin + homeProbBoost, odds: toNum(m.homeOdds ?? m.home_odds) },
     { prob: awayWin + awayProbBoost, odds: toNum(m.awayOdds ?? m.away_odds) },
@@ -274,13 +323,19 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
     { prob: gg + bttsYesBoost, odds: toNum(m.bttsYesOdds ?? m.btts_yes_odds) },
   ];
   let bestValueEdge = 0;
+  let suspectModelOverreach = false;
   for (const chk of evChecks) {
     if (chk.odds > 1.25 && chk.prob >= 54) {
       const edgePct = chk.prob - 100 / chk.odds;
-      if (edgePct > bestValueEdge) bestValueEdge = edgePct;
+      // Bookmakers offering 2.10+ on a supposedly 65%+ outcome signals missing team news / model overreach
+      if (chk.odds >= 2.1 && edgePct >= 20) {
+        suspectModelOverreach = true;
+      } else if (edgePct > bestValueEdge) {
+        bestValueEdge = edgePct;
+      }
     }
   }
-  if (bestValueEdge >= 10) {
+  if (bestValueEdge >= 8 && !suspectModelOverreach) {
     chanceBoost += 3;
     ratingBoost += 2;
     tags.push(`Market Mispricing (+${bestValueEdge.toFixed(1)}% edge)`);
@@ -289,26 +344,34 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   // 8. Contradictory Favorite Trap Guard (Volatility Outlier)
   let isVolatileOutlier = false;
   if (
-    homeWin >= 60 &&
-    ((hasBothForms && homeForm.points <= 5 && awayForm.points >= 10) ||
+    homeWin >= 56 &&
+    ((hasBothForms && homeForm.points <= 5 && awayForm.points >= 9) ||
       (h2hGP >= 3 && h2hA >= 55) ||
-      (hgc >= 1.75 && acs >= 38 && ppgGap < 0.25))
+      (hgc >= 1.7 && acs >= 36 && ppgGap < 0.3) ||
+      (draw >= 29 && homeWin < 68 && ppgGap < 0.45))
   ) {
-    homeTrapPenalty = 10;
+    homeTrapPenalty = 11;
     drawProbBoost += 2.5;
     isVolatileOutlier = true;
     tags.push("Home Favorite Trap Risk");
   }
   if (
-    awayWin >= 58 &&
-    ((hasBothForms && awayForm.points <= 5 && homeForm.points >= 10) ||
+    awayWin >= 55 &&
+    ((hasBothForms && awayForm.points <= 5 && homeForm.points >= 9) ||
       (h2hGP >= 3 && h2hH >= 55) ||
-      (agc >= 1.75 && hcs >= 38 && ppgGap > -0.25))
+      (agc >= 1.7 && hcs >= 36 && ppgGap > -0.3) ||
+      (draw >= 29 && awayWin < 66 && ppgGap > -0.45))
   ) {
-    awayTrapPenalty = 10;
+    awayTrapPenalty = 11;
     drawProbBoost += 2.5;
     isVolatileOutlier = true;
     tags.push("Away Favorite Trap Risk");
+  }
+  if (suspectModelOverreach) {
+    isVolatileOutlier = true;
+    homeTrapPenalty = Math.max(homeTrapPenalty, 6);
+    awayTrapPenalty = Math.max(awayTrapPenalty, 6);
+    tags.push("Bookie-Model Divergence Caution");
   }
   if (draw >= 30 && Math.abs(ppgGap) <= 0.15 && Math.abs(posGap) <= 3 && !isVolatileOutlier) {
     drawProbBoost += 3;
@@ -381,7 +444,11 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
 
     if (mkt.includes("under") || (mkt.includes("o/u") && opt.includes("under"))) {
       const delta = underProbBoost;
-      return { probDelta: delta, scoreDelta: delta * 1.15, isTrap: false };
+      return {
+        probDelta: delta,
+        scoreDelta: isUnderGoalTrap ? delta * 1.15 - 8 : delta * 1.15,
+        isTrap: isUnderGoalTrap,
+      };
     }
 
     if (mkt.includes("combo")) {
