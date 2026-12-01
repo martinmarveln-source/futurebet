@@ -340,3 +340,64 @@ describe("1-for-1 Multi-Betslip Regenerate Replacement", () => {
     assert.equal(regenExhausted.matches[0].match, "Match One");
   });
 });
+
+describe("Curated Slip Role Access & Booking Code Redaction Security", () => {
+  it("makes 2+ odds available to all users while preserving existing role locks on higher tiers", () => {
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("banker_2x_today_2026-12-01"), "free");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("banker_2x_weekend_2026-12-01"), "free");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("value_3x_today_2026-12-01"), "silver");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("today_top_picks_15_today_2026-12-01"), "silver");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("multi_5x_today_2026-12-01"), "premium");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("mega_10x_today_2026-12-01"), "premium");
+    assert.equal(engineMod.getRequiredTierForCuratedSlip("jackpot_weekend_1000x_jackpot_2026-12-01"), "premium");
+
+    // Free users: ONLY 2+ odds unlocked
+    assert.equal(engineMod.canUserAccessCuratedTier("free", "free"), true);
+    assert.equal(engineMod.canUserAccessCuratedTier("silver", "free"), false);
+    assert.equal(engineMod.canUserAccessCuratedTier("premium", "free"), false);
+
+    // Silver users: 2+ and Silver tiers unlocked, Premium remains locked
+    assert.equal(engineMod.canUserAccessCuratedTier("free", "silver"), true);
+    assert.equal(engineMod.canUserAccessCuratedTier("silver", "silver"), true);
+    assert.equal(engineMod.canUserAccessCuratedTier("premium", "silver"), false);
+
+    // Premium and Admin: all tiers unlocked
+    assert.equal(engineMod.canUserAccessCuratedTier("premium", "premium"), true);
+    assert.equal(engineMod.canUserAccessCuratedTier("premium", "admin"), true);
+  });
+
+  it("enforces booking-code redaction on locked slips across multi-bet-presets, MultiBetHub, and booking-code API", () => {
+    const presetsSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/app/api/multi-bet-presets/route.ts"),
+      "utf8"
+    );
+    assert.ok(presetsSrc.includes('minTierRequired: "free"'), "2+ odds must have minTierRequired: free");
+    assert.ok(
+      presetsSrc.includes("const visibleCodes = s.isLocked ? {} : (dbCodesMap[recId] || {});"),
+      "multi-bet-presets MUST redact bookingCodes when s.isLocked is true"
+    );
+
+    const hubSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/components/Dashboard/MultiBetHub.tsx"),
+      "utf8"
+    );
+    assert.ok(
+      hubSrc.includes("!slip.isLocked && slip.bookingCodes && Object.keys(slip.bookingCodes).length > 0"),
+      "MultiBetHub MUST NOT render bookingCodes pills when slip.isLocked is true"
+    );
+
+    const bookingSrc = fs.readFileSync(
+      path.join(repoRoot, "apps/web/src/app/api/booking-code/route.ts"),
+      "utf8"
+    );
+    assert.ok(
+      bookingSrc.includes("getSlipAccessDenialResponse"),
+      "/api/booking-code must enforce curated slip tier checks on GET and POST"
+    );
+    assert.ok(
+      bookingSrc.includes('userTier !== "admin"'),
+      "/api/booking-code attach_code must require admin access"
+    );
+    assert.ok(bookingSrc.includes("isBanned"), "/api/booking-code must enforce ban checks");
+  });
+});

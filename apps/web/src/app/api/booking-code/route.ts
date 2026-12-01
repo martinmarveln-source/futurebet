@@ -1,6 +1,14 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 import sql from "@/app/api/utils/sql";
+import { auth } from "@/auth";
+import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
+import {
+  canUserAccessCuratedTier,
+  getRequiredTierForCuratedSlip,
+  isCuratedSlipId,
+  type CuratedUserTier,
+} from "@/lib/multiBetEngine";
 import { normalizePickDescriptor } from "@/utils/pickEngine";
 
 interface MatchItem {
@@ -360,8 +368,47 @@ async function tryMintRealBookingCode(
   }
 }
 
+async function resolveBookingUserAccess(): Promise<
+  { banned: true } | { banned: false; userTier: CuratedUserTier }
+> {
+  let userTier: CuratedUserTier = "free";
+  try {
+    const session = await auth();
+    const userId = session?.user?.id;
+    const userEmail = session?.user?.email;
+    if (userId || userEmail) {
+      const snap = await getUserTierSnapshot(sql, { id: userId, email: userEmail });
+      if (snap.isBanned) return { banned: true };
+      if (snap.isAdmin) userTier = "admin";
+      else if (snap.isPremium || snap.isPro) userTier = "premium";
+      else if (snap.isSilver) userTier = "silver";
+    }
+  } catch (err) {
+    console.warn("Booking code session lookup degraded:", err);
+  }
+  return { banned: false, userTier };
+}
+
+function getSlipAccessDenialResponse(targetId: string | null | undefined, userTier: CuratedUserTier) {
+  if (!targetId || !isCuratedSlipId(targetId)) return null;
+  const requiredTier = getRequiredTierForCuratedSlip(targetId);
+  if (!canUserAccessCuratedTier(requiredTier, userTier)) {
+    return NextResponse.json(
+      { error: `Unlock ${requiredTier.toUpperCase()} access to view booking codes for this curated slip.` },
+      { status: 403, headers: { "Cache-Control": "private, no-store" } }
+    );
+  }
+  return null;
+}
+
 export async function POST(req: Request) {
   try {
+    const access = await resolveBookingUserAccess();
+    if (access.banned) {
+      return createSuspendedResponse();
+    }
+    const { userTier } = access;
+
     const body = (await req.json()) as BookingRequest;
     const { matches = [], stake, slipId, action, nativeCode } = body;
     const bookmakerKey = (String(body.bookmaker || "SPORTYBET").toUpperCase()) as BookmakerKey;
@@ -371,6 +418,12 @@ export async function POST(req: Request) {
     // ACTION: Admin attaching/updating a verified native bookmaker code
     // ------------------------------------------------------------------------
     if (action === "attach_code") {
+      if (userTier !== "admin") {
+        return NextResponse.json(
+          { error: "Admin access required to attach booking codes." },
+          { status: 403, headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
       const targetSlipId = slipId || body.ticketId;
       const cleanCode = (nativeCode || body.code || "").trim().toUpperCase();
 
@@ -504,6 +557,9 @@ export async function POST(req: Request) {
         payload: updatedPayload,
       });
     }
+
+    const denied = getSlipAccessDenialResponse(slipId, userTier);
+    if (denied) return denied;
 
     // ------------------------------------------------------------------------
     // DEFAULT ACTION: Generate or Fetch Booking Code Payload
@@ -757,28 +813,44 @@ export async function POST(req: Request) {
       }
     }
 
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error: any) {
     console.error("Booking Code Generation Error:", error);
     return NextResponse.json(
       { error: "Failed to generate booking code. Please try again." },
-      { status: 500 }
+      { status: 500, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }
 
 export async function GET(req: Request) {
+  const access = await resolveBookingUserAccess();
+  if (access.banned) {
+    return createSuspendedResponse();
+  }
+  const { userTier } = access;
+
   const { searchParams } = new URL(req.url);
   const code = (searchParams.get("code") || "").trim().toUpperCase();
   const slipId = (searchParams.get("slipId") || "").trim();
 
   if (!code && !slipId) {
-    return NextResponse.json({ error: "Code or slipId parameter is required." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Code or slipId parameter is required." },
+      { status: 400, headers: { "Cache-Control": "private, no-store" } }
+    );
   }
+
+  const directDenied =
+    getSlipAccessDenialResponse(slipId, userTier) || getSlipAccessDenialResponse(code, userTier);
+  if (directDenied) return directDenied;
 
   // 1. Check in-memory cache
   if (code && codeCache.has(code)) {
-    return NextResponse.json(codeCache.get(code));
+    const cached = codeCache.get(code);
+    const cacheDenied = getSlipAccessDenialResponse(cached?.slipId || cached?.ticketId, userTier);
+    if (cacheDenied) return cacheDenied;
+    return NextResponse.json(cached, { headers: { "Cache-Control": "private, no-store" } });
   }
 
   // 2. Query Neon Postgres DB
@@ -793,27 +865,51 @@ export async function GET(req: Request) {
         `;
         if (rows && rows.length > 0) {
           const row = rows[0];
-          return NextResponse.json({
-            success: true,
-            slipId,
-            title: row.title,
-            nativeCodes: row.booking_codes || {},
-            combinedOdds: row.combined_odds,
-          });
+          return NextResponse.json(
+            {
+              success: true,
+              slipId,
+              title: row.title,
+              nativeCodes: row.booking_codes || {},
+              combinedOdds: row.combined_odds,
+            },
+            { headers: { "Cache-Control": "private, no-store" } }
+          );
         }
       }
 
       if (code) {
         const rows = await sql`
-          SELECT payload, is_verified_native, native_codes
+          SELECT slip_id, payload, is_verified_native, native_codes
           FROM futurebet_booking_codes
           WHERE UPPER(code) = ${code}
           LIMIT 1;
         `;
         if (rows && rows.length > 0 && rows[0]?.payload) {
           const resPayload = rows[0].payload;
+          const rowDenied = getSlipAccessDenialResponse(
+            rows[0].slip_id || resPayload?.slipId || resPayload?.ticketId,
+            userTier
+          );
+          if (rowDenied) return rowDenied;
           codeCache.set(code, resPayload);
-          return NextResponse.json(resPayload);
+          return NextResponse.json(resPayload, { headers: { "Cache-Control": "private, no-store" } });
+        }
+
+        // Prevent leaking curated slip codes even if legacy curated row exists only in curated_multi_bet_history
+        const curatedRows = await sql`
+          SELECT id
+          FROM curated_multi_bet_history
+          WHERE EXISTS (
+            SELECT 1
+            FROM jsonb_each_text(COALESCE(booking_codes, '{}'::jsonb)) kv
+            WHERE UPPER(kv.value) = ${code}
+          )
+          LIMIT 1;
+        `;
+        if (curatedRows && curatedRows.length > 0) {
+          const curatedDenied = getSlipAccessDenialResponse(curatedRows[0].id, userTier);
+          if (curatedDenied) return curatedDenied;
         }
       }
     } catch (dbErr) {
@@ -821,5 +917,8 @@ export async function GET(req: Request) {
     }
   }
 
-  return NextResponse.json({ error: "Booking code not found or expired." }, { status: 404 });
+  return NextResponse.json(
+    { error: "Booking code not found or expired." },
+    { status: 404, headers: { "Cache-Control": "private, no-store" } }
+  );
 }

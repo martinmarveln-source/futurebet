@@ -20,13 +20,16 @@ export interface PresetLeg {
   consensusCount?: number;
 }
 
+export type CuratedRequiredTier = "free" | "silver" | "premium";
+export type CuratedUserTier = "free" | "silver" | "premium" | "admin";
+
 export interface PresetSlip {
   id: string;
   slipId?: string;
   title: string;
   badge: string;
   tierTag: string;
-  minTierRequired: "silver" | "premium";
+  minTierRequired: CuratedRequiredTier;
   isLocked: boolean;
   targetOdds: string;
   combinedOdds: number;
@@ -39,6 +42,57 @@ export interface PresetSlip {
   status?: "pending" | "won" | "lost" | "postponed";
   isOddsFree?: boolean;
   matches: PresetLeg[];
+}
+
+export function getRequiredTierForCuratedSlip(slipIdOrBase: string): CuratedRequiredTier {
+  const id = String(slipIdOrBase || "").toLowerCase();
+  if (id === "banker_2x" || id.startsWith("banker_2x_")) return "free";
+  if (
+    id === "value_3x" ||
+    id.startsWith("value_3x_") ||
+    id === "today_top_picks_15" ||
+    id.startsWith("today_top_picks_15_")
+  ) {
+    return "silver";
+  }
+  if (
+    id === "multi_5x" ||
+    id.startsWith("multi_5x_") ||
+    id === "multiplier_5x" ||
+    id.startsWith("multiplier_5x_") ||
+    id === "mega_10x" ||
+    id.startsWith("mega_10x_") ||
+    id.startsWith("jackpot_") ||
+    id.startsWith("longshot_")
+  ) {
+    return "premium";
+  }
+  return "free";
+}
+
+export function isCuratedSlipId(slipIdOrCode: string): boolean {
+  const id = String(slipIdOrCode || "").toLowerCase();
+  return (
+    id.startsWith("banker_2x") ||
+    id.startsWith("value_3x") ||
+    id.startsWith("today_top_picks_15") ||
+    id.startsWith("multi_5x") ||
+    id.startsWith("multiplier_5x") ||
+    id.startsWith("mega_10x") ||
+    id.startsWith("jackpot_") ||
+    id.startsWith("longshot_")
+  );
+}
+
+export function canUserAccessCuratedTier(
+  requiredTier: CuratedRequiredTier,
+  userTier: CuratedUserTier
+): boolean {
+  if (requiredTier === "free") return true;
+  if (requiredTier === "silver") {
+    return userTier === "silver" || userTier === "premium" || userTier === "admin";
+  }
+  return userTier === "premium" || userTier === "admin";
 }
 
 export type RiskLevel = "safe" | "medium" | "aggressive";

@@ -8,6 +8,7 @@ import {
   buildOddsFreeTopSlip,
   buildScopeMatchPools,
   buildSlip,
+  canUserAccessCuratedTier,
   filterPoolByExcluded,
   getLagosDateISO,
   getMatchDateStr,
@@ -826,9 +827,9 @@ export async function GET(req: Request) {
         id: "banker_2x",
         title: scope === "weekend" ? "Weekend Banker Double" : "Daily Banker Double",
         badge: "2+ ODDS",
-        tierTag: "ULTRA SAFE",
-        minTierRequired: "silver",
-        isLocked: !canAccessSilverTier,
+        tierTag: "ULTRA SAFE • FREE ACCESS",
+        minTierRequired: "free",
+        isLocked: false,
         targetOdds: "2+",
         combinedOdds: odds2x,
         matchesCount: legs2x.length,
@@ -836,7 +837,7 @@ export async function GET(req: Request) {
         stake: stake2x,
         potentialWin: Math.round(stake2x * (odds2x > 1 ? odds2x : 1)),
         description: "Highest probability mathematical banker selections. Designed for conservative capital compounding.",
-        matches: canAccessSilverTier ? legs2x : [],
+        matches: legs2x,
       },
       {
         id: "value_3x",
@@ -987,9 +988,9 @@ export async function GET(req: Request) {
     }
 
     // Attach slipId, any pre-existing verified booking_codes, and any admin-trimmed overrides,
-    // and enforce user-tier redaction AFTER reading shared cache.
+    // and enforce user-tier redaction AFTER reading shared cache (redact matches AND bookingCodes on locked slips).
     const activeSlips = bundle.slips.map((s) => {
-      const hasAccess = s.minTierRequired === "silver" ? canAccessSilverTier : canAccessPremiumTier;
+      const hasAccess = canUserAccessCuratedTier(s.minTierRequired, userTier);
       return {
         ...s,
         isLocked: !hasAccess,
@@ -1027,13 +1028,14 @@ export async function GET(req: Request) {
 
     const enhancedSlips = activeSlips.map((s) => {
       const recId = `${s.id}_${scope}_${s.id === "longshot_1000x" ? mondayISO : todayISO}`;
+      const visibleCodes = s.isLocked ? {} : (dbCodesMap[recId] || {});
       const trimmed = dbTrimmedMap[recId] || adminTrimmedCache.get(recId);
       if (trimmed) {
         const stakeVal = resolveSlipStake(trimmed.combinedOdds, trimmed.stake ?? s.stake);
         return {
           ...s,
           slipId: recId,
-          bookingCodes: dbCodesMap[recId] || {},
+          bookingCodes: visibleCodes,
           combinedOdds: trimmed.combinedOdds,
           matchesCount: trimmed.matches.length,
           confidence: trimmed.confidence,
@@ -1045,7 +1047,7 @@ export async function GET(req: Request) {
       return {
         ...s,
         slipId: recId,
-        bookingCodes: dbCodesMap[recId] || {},
+        bookingCodes: visibleCodes,
       };
     });
 

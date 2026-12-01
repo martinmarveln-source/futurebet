@@ -1066,8 +1066,8 @@ export default function MultiBetHub({
                           {slip.description}
                         </p>
 
-                        {/* Verified Bookmaker Code Badges */}
-                        {slip.bookingCodes && Object.keys(slip.bookingCodes).length > 0 && (
+                        {/* Verified Bookmaker Code Badges (NEVER display on locked slips) */}
+                        {!slip.isLocked && slip.bookingCodes && Object.keys(slip.bookingCodes).length > 0 && (
                           <div className="flex flex-wrap items-center gap-2 mt-2.5">
                             {Object.entries(slip.bookingCodes).map(([bookie, code]) => (
                               <button
@@ -1245,7 +1245,7 @@ export default function MultiBetHub({
                             </p>
                           </div>
                           <div className="pt-1 flex justify-center">
-                            <UpgradeButton requiredTier={slip.minTierRequired} />
+                            <UpgradeButton plan={slip.minTierRequired === "silver" ? "silver" : "premium"} />
                           </div>
                         </div>
                       )}
