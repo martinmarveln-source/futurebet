@@ -3,6 +3,7 @@ import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
 import { computeIntelligence } from "@/utils/intelligenceEngine";
 import { getRecommendedMarket, parsePredictedScore, getOddsForRecommendation } from "@/utils/pickEngine";
+import { deriveDoubleChance, deriveOverUnder } from "@/app/api/utils/oddsMath";
 import { getMatchesCacheVersion, parseFtScore } from "@/lib/settlement";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
 import { warmTelegramAlertConfig } from "@/lib/telegram";
@@ -484,8 +485,20 @@ function sortMatchesByDateAsc(list) {
   return [...list].sort((a, b) => kickoffTs(a) - kickoffTs(b));
 }
 
-function mapSheetRowToMatch(row) {
+function mapSheetRowToMatch(row, rawFallback = null) {
   const parsedDate = parseDate(row[COLUMNS.date]);
+  const homeOdds = toNumber(row[COLUMNS.homeOdds]);
+  const drawOdds = toNumber(row[COLUMNS.drawOdds]);
+  const awayOdds = toNumber(row[COLUMNS.awayOdds]);
+  const o25Odds = toNumber(row[COLUMNS.o25Odds]);
+  const u25Odds = toNumber(row[COLUMNS.u25Odds]);
+
+  const derivedDc = deriveDoubleChance(homeOdds, drawOdds, awayOdds);
+  const derivedOu = deriveOverUnder(o25Odds, u25Odds);
+
+  const rawDc1X = toNumber(rawFallback?.dc1X ?? rawFallback?.dc1x);
+  const rawDc12 = toNumber(rawFallback?.dc12);
+  const rawDcX2 = toNumber(rawFallback?.dcX2 ?? rawFallback?.dcx2);
 
   return {
     sn: row[COLUMNS.sn] || "",
@@ -559,6 +572,7 @@ function mapSheetRowToMatch(row) {
     score21: toNumber(row[COLUMNS.score21]),
     score02: toNumber(row[COLUMNS.score02]),
     score12: toNumber(row[COLUMNS.score12]),
+    score22: toNumber(rawFallback?.score22),
 
     H2H_H: toNumber(row[COLUMNS.h2hH]),
     H2H_D: toNumber(row[COLUMNS.h2hD]),
@@ -582,21 +596,24 @@ function mapSheetRowToMatch(row) {
     flag: row[COLUMNS.flag] || "",
     predictionValidation: row[COLUMNS.predictionValidation] || "",
 
-    homeOdds: toNumber(row[COLUMNS.homeOdds]),
-    drawOdds: toNumber(row[COLUMNS.drawOdds]),
-    awayOdds: toNumber(row[COLUMNS.awayOdds]),
+    homeOdds,
+    drawOdds,
+    awayOdds,
+    dc1X: rawDc1X > 1 ? rawDc1X : toNumber(derivedDc.dc1X),
+    dc12: rawDc12 > 1 ? rawDc12 : toNumber(derivedDc.dc12),
+    dcX2: rawDcX2 > 1 ? rawDcX2 : toNumber(derivedDc.dcX2),
     o05Odds: toNumber(row[COLUMNS.o05Odds]),
     u05Odds: toNumber(row[COLUMNS.u05Odds]),
-    o15Odds: toNumber(row[COLUMNS.o15Odds]),
-    u15Odds: toNumber(row[COLUMNS.u15Odds]),
-    o25Odds: toNumber(row[COLUMNS.o25Odds]),
-    u25Odds: toNumber(row[COLUMNS.u25Odds]),
-    o35Odds: toNumber(row[COLUMNS.o35Odds]),
-    u35Odds: toNumber(row[COLUMNS.u35Odds]),
-    o45Odds: toNumber(row[COLUMNS.o45Odds]),
-    u45Odds: toNumber(row[COLUMNS.u45Odds]),
+    o15Odds: toNumber(row[COLUMNS.o15Odds]) || toNumber(derivedOu.o15Odds),
+    u15Odds: toNumber(row[COLUMNS.u15Odds]) || toNumber(derivedOu.u15Odds),
+    o25Odds,
+    u25Odds,
+    o35Odds: toNumber(row[COLUMNS.o35Odds]) || toNumber(derivedOu.o35Odds),
+    u35Odds: toNumber(row[COLUMNS.u35Odds]) || toNumber(derivedOu.u35Odds),
+    o45Odds: toNumber(row[COLUMNS.o45Odds]) || toNumber(derivedOu.o45Odds),
+    u45Odds: toNumber(row[COLUMNS.u45Odds]) || toNumber(derivedOu.u45Odds),
     bttsYesOdds: toNumber(row[COLUMNS.bttsYesOdds]),
-    bttsNoOdds:  toNumber(row[COLUMNS.bttsNoOdds]),
+    bttsNoOdds: toNumber(row[COLUMNS.bttsNoOdds]),
 
     fullLeague: `${row[COLUMNS.country] || ""} - ${
       row[COLUMNS.league] || ""
@@ -831,7 +848,7 @@ async function fetchMatchesFromSheet(includeAll = false) {
         }
         const parsedDate = parseDate(rowArr[COLUMNS.date]);
         if (!includeAll && parsedDate && parsedDate < today) continue;
-        matches.push(mapSheetRowToMatch(rowArr));
+        matches.push(mapSheetRowToMatch(rowArr, raw));
       }
 
       return {

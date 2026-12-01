@@ -2,7 +2,7 @@
 "use client";
 
 import React, { useState, useMemo, useCallback, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ShieldCheck,
   Flame,
@@ -118,6 +118,8 @@ export default function MultiBetHub({
   // Admin settlement audit — inline FT score editor & re-settle all pending
   const [editingLeg, setEditingLeg] = useState<{ slipId: string; idx: number; score: string } | null>(null);
   const [resettlingAll, setResettlingAll] = useState(false);
+  const queryClient = useQueryClient();
+  const forceRefreshNextRef = useRef(false);
 
   // Lookup full match stats from /api/matches so TeamComparisonModal displays real PPG/goals/H2H/recent form
   const handleOpenH2H = useCallback(async (leg: any) => {
@@ -199,27 +201,70 @@ export default function MultiBetHub({
     });
   }, []);
 
-  // Admin: regenerate slip excluding removed legs
+  // Admin: regenerate slip replacing removed legs 1-for-1 while locking remaining legs
   const handleRegenerateSlip = useCallback(async (slip: any, removedIndices: Set<number>) => {
     const excludedMatches = Array.from(removedIndices).map((i) => slip.matches?.[i]?.match).filter(Boolean);
     if (!excludedMatches.length) return;
-    setRegeneratingSlipId(slip.slipId || slip.id);
+    const sid = slip.slipId || slip.id;
+    setRegeneratingSlipId(sid);
     try {
       const res = await fetch("/api/multi-bet-presets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "regenerate_slip",
-          slipId: slip.slipId || slip.id,
+          slipId: sid,
           excludedMatches,
+          matches: slip.matches,
+          targetOdds: slip.targetOdds,
+          title: slip.title,
+          stake: resolveSlipStake(slip.combinedOdds || 0, slip.stake),
           scope,
         }),
       });
       const result = await res.json();
       if (result.success) {
-        toast.success("Slip regenerated without removed matches.");
-        setRemovedLegs((prev) => { const copy = { ...prev }; delete copy[slip.slipId || slip.id]; return copy; });
+        setRemovedLegs((prev) => { const copy = { ...prev }; delete copy[sid]; return copy; });
+
+        if (result.deletedSlip) {
+          queryClient.setQueryData(["multi-bet-presets", scope], (old: any) => {
+            if (!old?.slips) return old;
+            return {
+              ...old,
+              slips: old.slips.filter((s: any) => (s.slipId || s.id) !== sid),
+            };
+          });
+        } else if (result.updatedSlip) {
+          queryClient.setQueryData(["multi-bet-presets", scope], (old: any) => {
+            if (!old?.slips) return old;
+            return {
+              ...old,
+              slips: old.slips.map((s: any) =>
+                (s.slipId || s.id) === sid
+                  ? {
+                      ...s,
+                      matches: result.updatedSlip.matches,
+                      matchesCount: result.updatedSlip.matchesCount,
+                      combinedOdds: result.updatedSlip.combinedOdds,
+                      confidence: result.updatedSlip.confidence,
+                      stake: result.updatedSlip.stake,
+                      potentialWin: result.updatedSlip.potentialWin,
+                    }
+                  : s
+              ),
+            };
+          });
+        }
+
+        if (result.exhausted || result.replacedCount < result.requestedCount) {
+          toast.warning(result.message || "Some removed matches could not be replaced in this window.");
+        } else {
+          toast.success(result.message || "Replaced selected match(es) with new selections.");
+        }
+
+        forceRefreshNextRef.current = true;
         refetch();
+        queryClient.invalidateQueries({ queryKey: ["multi-bet-presets-history"] });
       } else {
         toast.error(result.error || "Failed to regenerate slip.");
       }
@@ -228,7 +273,7 @@ export default function MultiBetHub({
     } finally {
       setRegeneratingSlipId(null);
     }
-  }, [scope]);
+  }, [scope, queryClient]);
 
   // Admin: remove marked match(es) from a Live Slip without replacing them (e.g. postponed match)
   const handleRemoveMatchesFromSlip = useCallback(async (slip: any, removedIndices: Set<number>) => {
@@ -252,6 +297,7 @@ export default function MultiBetHub({
       if (result.success) {
         toast.success(result.message || "Match(es) removed from slip.");
         setRemovedLegs((prev) => { const copy = { ...prev }; delete copy[sid]; return copy; });
+        forceRefreshNextRef.current = true;
         refetch();
         refetchHistory();
       } else {
@@ -382,7 +428,12 @@ export default function MultiBetHub({
   const { data, isLoading, isRefetching, refetch } = useQuery({
     queryKey: ["multi-bet-presets", scope],
     queryFn: async () => {
-      const res = await fetch(`/api/multi-bet-presets?scope=${scope}`);
+      const forceRefresh = forceRefreshNextRef.current;
+      forceRefreshNextRef.current = false;
+      const url = forceRefresh
+        ? `/api/multi-bet-presets?scope=${scope}&refresh=true`
+        : `/api/multi-bet-presets?scope=${scope}`;
+      const res = await fetch(url);
       if (!res.ok) throw new Error("Failed to load multi-bet presets");
       return res.json();
     },

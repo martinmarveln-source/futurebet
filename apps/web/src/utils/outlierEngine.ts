@@ -327,8 +327,8 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   for (const chk of evChecks) {
     if (chk.odds > 1.25 && chk.prob >= 54) {
       const edgePct = chk.prob - 100 / chk.odds;
-      // Bookmakers offering 2.10+ on a supposedly 65%+ outcome signals missing team news / model overreach
-      if (chk.odds >= 2.1 && edgePct >= 20) {
+      // Bookmakers offering 1.75+ on a supposedly 20%+ higher probability outcome signals missing team news / model overreach
+      if (chk.odds >= 1.75 && edgePct >= 20) {
         suspectModelOverreach = true;
       } else if (edgePct > bestValueEdge) {
         bestValueEdge = edgePct;
