@@ -1,5 +1,13 @@
 import { analyzeMatchOutliers } from "@/utils/outlierEngine";
 import { parseFtScore, parseMatchKickoffMs, resolveSlipStake, toSafeDateISO } from "@/lib/settlement";
+import {
+  parseRecentMatchHistory,
+  parseH2HMatchHistory,
+  computeDixonColesModel,
+  evaluateAirtightDoubleChance,
+  evaluateAirtightOver15,
+  evaluateAirtightComboDCAndO15,
+} from "@/utils/airtightMarketEngine";
 
 export interface PresetLeg {
   match: string;
@@ -478,7 +486,7 @@ export function resolveSlipPresetSpec(
         targetMinOdds: 3.0,
         targetMaxOdds: 3.85,
         minLegs: 3,
-        maxLegs: 4,
+        maxLegs: 5,
         maxPerLeague: 2,
         maxGlobalUsage: 2,
         title: scope === "weekend" ? "Weekend Value Treble" : "Daily Value Treble",
@@ -492,7 +500,7 @@ export function resolveSlipPresetSpec(
         targetMinOdds: 5.0,
         targetMaxOdds: 6.75,
         minLegs: 4,
-        maxLegs: 6,
+        maxLegs: 7,
         maxPerLeague: 2,
         maxGlobalUsage: 2,
         title: scope === "weekend" ? "Weekend 5x Multiplier" : "Daily 5x Multiplier",
@@ -506,7 +514,7 @@ export function resolveSlipPresetSpec(
         targetMinOdds: 10.0,
         targetMaxOdds: 14.5,
         minLegs: 6,
-        maxLegs: 8,
+        maxLegs: 10,
         maxPerLeague: 2,
         maxGlobalUsage: 2,
         title: scope === "weekend" ? "Weekend 10x Mega Accumulator" : "Daily 10x Mega Accumulator",
@@ -676,55 +684,39 @@ export function analyzeStandingsAndMotivation(m: any) {
   };
 }
 
-export function parseFormPoints(formRaw: any, recentRaw: any) {
-  let wins = 0;
-  let draws = 0;
-  let losses = 0;
-  let goalSum = 0;
-  let scoreMatches = 0;
-
-  const wdl = String(formRaw || "").toUpperCase().replace(/[^WDL]/g, "").slice(-5);
-  if (wdl.length >= 2) {
-    for (const ch of wdl) {
-      if (ch === "W") wins++;
-      else if (ch === "D") draws++;
-      else if (ch === "L") losses++;
-    }
-  }
-
-  const recentStr = String(recentRaw || "");
-  if (recentStr) {
-    const scoreMatchesArr = recentStr.match(/\b(\d+)\s*[:\-]\s*(\d+)\b/g);
-    if (scoreMatchesArr && scoreMatchesArr.length > 0) {
-      for (const s of scoreMatchesArr.slice(0, 6)) {
-        const p = parseFtScore(s);
-        if (p) {
-          goalSum += p.total;
-          scoreMatches++;
-        }
-      }
-    }
-    if (wdl.length === 0) {
-      const tags = recentStr.toUpperCase().match(/\(([WDL])\)/g);
-      if (tags && tags.length > 0) {
-        for (const t of tags.slice(0, 5)) {
-          if (t.includes("W")) wins++;
-          else if (t.includes("D")) draws++;
-          else if (t.includes("L")) losses++;
-        }
-      }
-    }
-  }
-
-  const count = wins + draws + losses;
-  const ppg = count > 0 ? (wins * 3 + draws) / count : 0;
-  const avgMatchGoals = scoreMatches > 0 ? goalSum / scoreMatches : 0;
-  return { ppg, wins, draws, losses, count, avgMatchGoals };
+export function parseFormPoints(formRaw: any, recentRaw: any, teamName = "", isHomePerspective = true) {
+  const parsed = parseRecentMatchHistory(recentRaw, formRaw, teamName, isHomePerspective);
+  return {
+    ppg: parsed.weightedPpg || parsed.ppg,
+    wins: parsed.wins,
+    draws: parsed.draws,
+    losses: parsed.losses,
+    count: parsed.count,
+    avgMatchGoals: parsed.source === "recent" ? parsed.recentGF + parsed.recentGA : 0,
+  };
 }
 
 export function analyzeRecentMatches(m: any) {
-  const home = parseFormPoints(m.hForm, m.H_Recent || m.hRecent);
-  const away = parseFormPoints(m.aForm, m.A_Recent || m.aRecent);
+  const homeName = String(m.home || m.home_team || "");
+  const awayName = String(m.away || m.away_team || "");
+  const homeFull = parseRecentMatchHistory(m.H_Recent ?? m.hRecent, m.hForm, homeName, true);
+  const awayFull = parseRecentMatchHistory(m.A_Recent ?? m.aRecent, m.aForm, awayName, false);
+  const home = {
+    ppg: homeFull.weightedPpg || homeFull.ppg,
+    wins: homeFull.wins,
+    draws: homeFull.draws,
+    losses: homeFull.losses,
+    count: homeFull.count,
+    avgMatchGoals: homeFull.source === "recent" ? homeFull.recentGF + homeFull.recentGA : 0,
+  };
+  const away = {
+    ppg: awayFull.weightedPpg || awayFull.ppg,
+    wins: awayFull.wins,
+    draws: awayFull.draws,
+    losses: awayFull.losses,
+    count: awayFull.count,
+    avgMatchGoals: awayFull.source === "recent" ? awayFull.recentGF + awayFull.recentGA : 0,
+  };
   const hasRecent = home.count >= 3 || away.count >= 3;
   const recentDelta = home.count >= 2 && away.count >= 2 ? home.ppg - away.ppg : 0;
 
@@ -734,9 +726,9 @@ export function analyzeRecentMatches(m: any) {
     away,
     recentDelta,
     homeIsHot: home.count >= 3 && home.ppg >= 2.0,
-    homeIsSlumping: home.count >= 3 && home.losses >= 3,
+    homeIsSlumping: home.count >= 3 && (home.losses >= 3 || homeFull.last2Losses >= 2),
     awayIsHot: away.count >= 3 && away.ppg >= 2.0,
-    awayIsSlumping: away.count >= 3 && away.losses >= 3,
+    awayIsSlumping: away.count >= 3 && (away.losses >= 3 || awayFull.last2Losses >= 2),
     recentGoalsAvg:
       home.avgMatchGoals > 0 && away.avgMatchGoals > 0
         ? (home.avgMatchGoals + away.avgMatchGoals) / 2
@@ -745,142 +737,49 @@ export function analyzeRecentMatches(m: any) {
 }
 
 export function analyzeH2HProfile(m: any) {
-  let gp = toNum(m.H2H_GP ?? m.h2hGP);
-  const hWins = toNum(m.H2H_H ?? m.h2hH);
-  const draws = toNum(m.H2H_D ?? m.h2hD);
-  const aWins = toNum(m.H2H_A ?? m.h2hA);
-  const ov = toNum(m.H2H_OV ?? m.h2hOV);
-  const un = toNum(m.H2H_UN ?? m.h2hUN);
-  const gg = toNum(m.H2H_GG ?? m.h2hGG);
-  const ng = toNum(m.H2H_NG ?? m.h2hNG);
-
-  const toRate = (v: number) => (gp > 0 && v <= gp ? (v / gp) * 100 : v);
-  const hRate = toRate(hWins);
-  const dRate = toRate(draws);
-  const aRate = toRate(aWins);
-  const ovRate = toRate(ov);
-  const unRate = toRate(un);
-  const ggRate = toRate(gg);
-  const ngRate = ng > 0 ? toRate(ng) : ggRate > 0 ? Math.max(0, 100 - ggRate) : 0;
-
-  let recentAvgGoals = 0;
-  let recentOver15Count = 0;
-  let recentParsedCount = 0;
-  const h2hText = String(m.H2H_Recent || m.H2H_Match || "").trim();
-  if (h2hText) {
-    const matchesArr = h2hText.match(/\b(\d+)\s*[:\-]\s*(\d+)\b/g);
-    if (matchesArr && matchesArr.length > 0) {
-      let gSum = 0;
-      for (const s of matchesArr.slice(0, 6)) {
-        const p = parseFtScore(s);
-        if (p) {
-          gSum += p.total;
-          if (p.total >= 2) recentOver15Count++;
-          recentParsedCount++;
-        }
-      }
-      if (recentParsedCount > 0) {
-        recentAvgGoals = gSum / recentParsedCount;
-        if (gp === 0) gp = recentParsedCount;
-      }
-    }
-  }
-
+  const h2h = parseH2HMatchHistory(m);
   return {
-    hasH2H: gp >= 2,
-    gp,
-    homeUnbeatenRate: hRate + dRate,
-    awayUnbeatenRate: aRate + dRate,
-    homeWinRate: hRate,
-    awayWinRate: aRate,
-    ov25Rate: ovRate,
-    un25Rate: unRate,
-    bttsRate: ggRate,
-    bttsNoRate: ngRate,
-    recentAvgGoals,
-    h2hOver15Rate: recentParsedCount > 0 ? (recentOver15Count / recentParsedCount) * 100 : 0,
+    hasH2H: h2h.hasH2H,
+    gp: h2h.gp,
+    homeUnbeatenRate: h2h.homeWinRate + h2h.drawRate,
+    awayUnbeatenRate: h2h.awayWinRate + h2h.drawRate,
+    homeWinRate: h2h.homeWinRate,
+    awayWinRate: h2h.awayWinRate,
+    ov25Rate: h2h.ov25Rate,
+    un25Rate: h2h.un25Rate,
+    bttsRate: h2h.ggRate,
+    bttsNoRate: h2h.ggRate > 0 ? Math.max(0, 100 - h2h.ggRate) : 0,
+    recentAvgGoals: h2h.avgGoals,
+    h2hOver15Rate: h2h.ov15Rate,
   };
 }
 
-function poissonPmf(k: number, lambda: number): number {
-  if (lambda <= 0) return k === 0 ? 1 : 0;
-  let fact = 1;
-  for (let i = 2; i <= k; i++) fact *= i;
-  return (Math.exp(-lambda) * Math.pow(lambda, k)) / fact;
-}
-
 export function computePoissonMetrics(m: any) {
-  const md = m?.raw_data && typeof m.raw_data === "object" ? { ...m.raw_data, ...m } : m;
-  const hgs = toNum(md.hgs);
-  const hgc = toNum(md.hgc);
-  const ags = toNum(md.ags);
-  const agc = toNum(md.agc);
-  const avg = toNum(md.avg);
-
-  let lambdaH = hgs > 0 && agc > 0 ? (hgs + agc) / 2 : hgs || agc || (avg > 0 ? avg * 0.54 : 1.35);
-  let lambdaA = ags > 0 && hgc > 0 ? (ags + hgc) / 2 : ags || hgc || (avg > 0 ? avg * 0.46 : 1.1);
-  lambdaH = Math.max(0.25, Math.min(3.8, lambdaH));
-  lambdaA = Math.max(0.2, Math.min(3.5, lambdaA));
-  const lambdaTotal = lambdaH + lambdaA;
-
-  let pHome = 0;
-  let pDraw = 0;
-  let pAway = 0;
-  let pOver15 = 0;
-  let pOver25 = 0;
-  let pUnder35 = 0;
-  let pUnder25 = 0;
-  let pBtts = 0;
-  let pHomeAndOver15 = 0;
-  let pAwayAndOver15 = 0;
-  let p1XAndOver15 = 0;
-  let pX2AndOver15 = 0;
+  const dc = computeDixonColesModel(m);
   let pGGAndOver25 = 0;
-
-  for (let hg = 0; hg <= 6; hg++) {
-    const ph = poissonPmf(hg, lambdaH);
-    for (let ag = 0; ag <= 6; ag++) {
-      const p = ph * poissonPmf(ag, lambdaA);
-      const tot = hg + ag;
-      if (hg > ag) pHome += p;
-      else if (hg === ag) pDraw += p;
-      else pAway += p;
-      if (tot >= 2) pOver15 += p;
-      if (tot >= 3) pOver25 += p;
-      if (tot <= 3) pUnder35 += p;
-      if (tot <= 2) pUnder25 += p;
-      if (hg > 0 && ag > 0) {
-        pBtts += p;
-        if (tot >= 3) pGGAndOver25 += p;
-      }
-      if (hg > ag && tot >= 2) pHomeAndOver15 += p;
-      if (ag > hg && tot >= 2) pAwayAndOver15 += p;
-      if (hg >= ag && tot >= 2) p1XAndOver15 += p;
-      if (ag >= hg && tot >= 2) pX2AndOver15 += p;
-    }
-  }
-
+  // Approximate joint GG & Over 2.5 cleanly bounded by pBtts and pOver25
+  pGGAndOver25 = Math.min(dc.pBtts, dc.pOver25) * 0.88;
   return {
-    lambdaH,
-    lambdaA,
-    lambdaTotal,
-    pHome: pHome * 100,
-    pDraw: pDraw * 100,
-    pAway: pAway * 100,
-    p1X: (pHome + pDraw) * 100,
-    pX2: (pDraw + pAway) * 100,
-    p12: (pHome + pAway) * 100,
-    pOver15: pOver15 * 100,
-    pOver25: pOver25 * 100,
-    pUnder35: pUnder35 * 100,
-    pUnder25: pUnder25 * 100,
-    pBtts: pBtts * 100,
-    pBttsNo: (1 - pBtts) * 100,
-    pHomeAndOver15: pHomeAndOver15 * 100,
-    pAwayAndOver15: pAwayAndOver15 * 100,
-    p1XAndOver15: p1XAndOver15 * 100,
-    pX2AndOver15: pX2AndOver15 * 100,
-    pGGAndOver25: pGGAndOver25 * 100,
+    lambdaH: dc.lambdaH,
+    lambdaA: dc.lambdaA,
+    lambdaTotal: dc.lambdaTotal,
+    pHome: dc.pHome,
+    pDraw: dc.pDraw,
+    pAway: dc.pAway,
+    p1X: dc.p1X,
+    pX2: dc.pX2,
+    p12: dc.p12,
+    pOver15: dc.pOver15,
+    pOver25: dc.pOver25,
+    pUnder35: dc.pUnder35,
+    pUnder25: dc.pUnder25,
+    pBtts: dc.pBtts,
+    pBttsNo: Math.max(0, 100 - dc.pBtts),
+    pHomeAndOver15: dc.pHomeAndOver15,
+    pAwayAndOver15: dc.pAwayAndOver15,
+    p1XAndOver15: dc.p1XAndOver15,
+    pX2AndOver15: dc.pX2AndOver15,
+    pGGAndOver25,
   };
 }
 
@@ -1061,33 +960,37 @@ export function extractEligibleMarkets(
   const h2hAwayBoost = h2h.hasH2H ? (h2h.awayUnbeatenRate >= 75 ? 4 : h2h.homeWinRate >= 60 ? -8 : 0) : 0;
   const h2hGoalBoost = h2h.hasH2H ? (h2h.ov25Rate >= 65 || h2h.recentAvgGoals >= 2.8 ? 4 : h2h.un25Rate >= 65 ? -6 : 0) : 0;
 
-  // 1. Double Chance 1X
+  // 1. Double Chance 1X (Airtight opponent & venue-split gates)
+  const dc1xEval = evaluateAirtightDoubleChance(md, "1X");
   const raw1XProb = hWin + draw;
-  const blended1X = poisson.p1X > 0 ? raw1XProb * 0.68 + poisson.p1X * 0.32 : raw1XProb;
-  const fair1XOdds = blended1X > 0 ? Number((1 / ((blended1X / 100) * 1.07)).toFixed(2)) : 1.28;
+  const blended1X = dc1xEval.calibratedProb;
+  const fair1XOdds = dc1xEval.fairOdds;
   const eff1XOdds = dc1X >= 1.15 ? dc1X : fair1XOdds;
   const ok1XOdds = ignoreOdds || (eff1XOdds >= 1.14 && eff1XOdds <= 1.55);
-  const venueHomeNotWeak = homeVenue.lost === 0 || homeVenue.lost <= 38;
+  const venueHomeNotWeak = homeVenue.lost === 0 || homeVenue.lost <= 35;
   const canDo1X =
     ok1XOdds &&
+    !dc1xEval.isTrap &&
     raw1XProb >= 72 &&
     poisson.p1X >= 68 &&
     !recent.homeIsSlumping &&
     standings.awayEdge < 4 &&
     venueHomeNotWeak &&
-    (hppg >= 1.25 || hWin >= 42) &&
-    (!recent.hasRecent || recent.away.ppg - recent.home.ppg <= 0.9);
+    (hppg >= 1.25 || hWin >= 42);
   if (canDo1X) {
     const isFortress = hppg >= 1.65 || hWin >= 52 || standings.homeEdge >= 4;
-    const consensus1X = countTrue([
-      raw1XProb >= 75,
-      poisson.p1X >= 72,
-      hppg >= 1.5 && (appg === 0 || hppg >= appg + 0.2),
-      recent.hasRecent && !recent.homeIsSlumping && recent.recentDelta >= 0,
-      standings.homeEdge >= 3,
-      h2h.hasH2H && h2h.homeUnbeatenRate >= 70,
-      homeVenue.win > 0 && homeVenue.lost <= 25,
-    ]);
+    const consensus1X = Math.max(
+      dc1xEval.consensusCount,
+      countTrue([
+        raw1XProb >= 75,
+        poisson.p1X >= 72,
+        hppg >= 1.5 && (appg === 0 || hppg >= appg + 0.2),
+        recent.hasRecent && !recent.homeIsSlumping && recent.recentDelta >= 0,
+        standings.homeEdge >= 3,
+        h2h.hasH2H && h2h.homeUnbeatenRate >= 70,
+        homeVenue.win > 0 && homeVenue.lost <= 25,
+      ])
+    );
     const adjConf =
       blended1X +
       (isFortress ? 3 : 0) +
@@ -1102,24 +1005,28 @@ export function extractEligibleMarkets(
       confidence: Math.min(93, adjConf),
       consensusCount: consensus1X,
       contextBonus: standings.homeEdge + homeFormBoost + h2hHomeBoost,
-      risk: consensus1X >= 2 ? "safe" : "medium",
+      risk: consensus1X >= 3 ? "safe" : "medium",
       reason: isFortress
         ? `Home fortress (${hppg.toFixed(2)} PPG) & ${Math.round(blended1X)}% 1X consensus`
-        : `Strong 1X cushion (${Math.round(blended1X)}%)`,
+        : `Airtight 1X cushion (${Math.round(blended1X)}%)`,
     });
   }
 
-  // 2. Double Chance X2
+  // 2. Double Chance X2 (Airtight opponent & away-venue gates)
+  const dcX2Eval = evaluateAirtightDoubleChance(md, "X2");
   const rawX2Prob = aWin + draw;
-  const blendedX2 = poisson.pX2 > 0 ? rawX2Prob * 0.68 + poisson.pX2 * 0.32 : rawX2Prob;
-  const fairX2Odds = blendedX2 > 0 ? Number((1 / ((blendedX2 / 100) * 1.07)).toFixed(2)) : 1.32;
+  const blendedX2 = dcX2Eval.calibratedProb;
+  const fairX2Odds = dcX2Eval.fairOdds;
   const effX2Odds = dcX2 >= 1.15 ? dcX2 : fairX2Odds;
-  const isHomeStrong = hppg >= 1.35 || hWin >= 35 || recent.homeIsHot || standings.homeEdge >= 4;
-  const isAwaySuperior = (appg >= 1.55 && appg - hppg >= 0.3 && aWin >= 42) || standings.awayEdge >= 6;
+  const isHomeStrongVenue =
+    (homeVenue.win >= 45 && hppg >= 1.55) || recent.homeIsHot || standings.homeEdge >= 4;
+  const isAwaySuperior =
+    (appg >= 1.5 && (hppg === 0 || appg - hppg >= 0.25) && aWin >= 40) || standings.awayEdge >= 6;
   const okX2Odds = ignoreOdds || (effX2Odds >= 1.15 && effX2Odds <= 1.55);
-  const venueAwayNotWeak = awayVenue.lost === 0 || awayVenue.lost <= 38;
+  const venueAwayNotWeak = awayVenue.lost === 0 || awayVenue.lost <= 35;
   if (
-    !isHomeStrong &&
+    !dcX2Eval.isTrap &&
+    !isHomeStrongVenue &&
     isAwaySuperior &&
     !recent.awayIsSlumping &&
     standings.homeEdge < 3 &&
@@ -1128,15 +1035,18 @@ export function extractEligibleMarkets(
     rawX2Prob >= 72 &&
     poisson.pX2 >= 68
   ) {
-    const consensusX2 = countTrue([
-      rawX2Prob >= 74,
-      poisson.pX2 >= 72,
-      appg >= 1.65 && appg - hppg >= 0.4,
-      recent.hasRecent && !recent.awayIsSlumping && recent.recentDelta <= 0,
-      standings.awayEdge >= 4,
-      h2h.hasH2H && h2h.awayUnbeatenRate >= 70,
-      awayVenue.win > 0 && awayVenue.lost <= 25,
-    ]);
+    const consensusX2 = Math.max(
+      dcX2Eval.consensusCount,
+      countTrue([
+        rawX2Prob >= 74,
+        poisson.pX2 >= 72,
+        appg >= 1.65 && appg - hppg >= 0.4,
+        recent.hasRecent && !recent.awayIsSlumping && recent.recentDelta <= 0,
+        standings.awayEdge >= 4,
+        h2h.hasH2H && h2h.awayUnbeatenRate >= 70,
+        awayVenue.win > 0 && awayVenue.lost <= 25,
+      ])
+    );
     const adjConf =
       blendedX2 + standings.awayEdge * 0.45 + awayFormBoost * 0.45 + h2hAwayBoost * 0.45;
     pushCandidate({
@@ -1144,79 +1054,78 @@ export function extractEligibleMarkets(
       option: "X2",
       bookieOdds: dcX2,
       fairOdds: fairX2Odds,
-      confidence: Math.min(90, adjConf),
+      confidence: Math.min(91, adjConf),
       consensusCount: consensusX2,
       contextBonus: standings.awayEdge + awayFormBoost + h2hAwayBoost,
-      risk: consensusX2 >= 2 ? "safe" : "medium",
+      risk: consensusX2 >= 3 ? "safe" : "medium",
       reason: `Away superiority (${appg.toFixed(2)} vs ${hppg.toFixed(2)} PPG) & ${Math.round(blendedX2)}% X2 consensus`,
     });
   }
 
-  // 3. Double Chance 12
-  const fair12Odds = draw > 0 ? Number((1 / (((100 - draw) / 100) * 1.08)).toFixed(2)) : 1.28;
+  // 3. Double Chance 12 (Strictly gated to <=16% draw risk)
+  const dc12Eval = evaluateAirtightDoubleChance(md, "12");
+  const fair12Odds = dc12Eval.fairOdds;
   const eff12Odds = dc12 >= 1.18 ? dc12 : fair12Odds;
   const recentDrawLight = !recent.hasRecent || (recent.home.draws <= 1 && recent.away.draws <= 1);
   if (
+    !dc12Eval.isTrap &&
     draw > 0 &&
-    draw <= 20 &&
-    poisson.p12 >= 76 &&
-    drawScoreSum < 26 &&
+    draw <= 16 &&
+    poisson.p12 >= 79 &&
+    drawScoreSum < 24 &&
     recentDrawLight &&
-    (hWin >= 44 || aWin >= 44) &&
+    (hWin >= 46 || aWin >= 46) &&
     (ignoreOdds || (eff12Odds >= 1.18 && eff12Odds <= 1.45))
   ) {
-    const consensus12 = countTrue([
-      draw <= 19,
-      poisson.p12 >= 78,
-      Math.abs(hppg - appg) >= 0.55,
-      recentDrawLight && recent.hasRecent,
-      avgGoals >= 2.5,
-    ]);
+    const consensus12 = Math.max(
+      dc12Eval.consensusCount,
+      countTrue([
+        draw <= 16,
+        poisson.p12 >= 80,
+        Math.abs(hppg - appg) >= 0.65,
+        recentDrawLight && recent.hasRecent,
+        avgGoals >= 2.5,
+      ])
+    );
     pushCandidate({
       market: "Double Chance",
       option: "12",
       bookieOdds: dc12,
       fairOdds: fair12Odds,
-      confidence: Math.min(89, (100 - draw) * 0.65 + poisson.p12 * 0.35),
+      confidence: Math.min(89, dc12Eval.calibratedProb),
       consensusCount: consensus12,
-      risk: consensus12 >= 2 ? "safe" : "medium",
+      risk: consensus12 >= 3 ? "safe" : "medium",
       reason: `Low draw rate (${draw}%) with ${Math.round(poisson.p12)}% Poisson 12 split`,
     });
   }
 
-  // 4. Over 1.5 Goals
-  const teamO15Signal = [toNum(md.hgsOver15), toNum(md.agsOver15), toNum(md.hgcOver15), toNum(md.agcOver15)]
-    .map((v) => (v > 0 && v <= 1 ? v * 100 : v))
-    .filter((v) => v > 0);
-  const empO15 = teamO15Signal.length > 0 ? teamO15Signal.reduce((a, b) => a + b, 0) / teamO15Signal.length : 0;
-  const o15ModelProb = empO15 > 0 ? poisson.pOver15 * 0.62 + empO15 * 0.38 : poisson.pOver15;
-  const fairO15Odds = o15ModelProb > 0 ? Number((1 / ((o15ModelProb / 100) * 1.06)).toFixed(2)) : 1.24;
+  // 4. Over 1.5 Goals (True match-level O15_HOME / O15_AWAY + Dixon-Coles + 0-0/1-0 trap guard)
+  const o15Eval = evaluateAirtightOver15(md);
+  const o15ModelProb = o15Eval.calibratedProb;
+  const fairO15Odds = o15Eval.fairOdds;
   const effO15Odds = o15Odds >= 1.16 ? o15Odds : fairO15Odds;
-  const notLowGoalTrap =
-    (avgGoals === 0 || avgGoals >= 2.1) &&
-    poisson.lambdaTotal >= 2.2 &&
-    !(hcs >= 42 && acs >= 42) &&
-    !(hfts >= 35 && afts >= 35) &&
-    (recent.recentGoalsAvg === 0 || recent.recentGoalsAvg >= 1.85) &&
-    !(h2h.hasH2H && h2h.un25Rate >= 65);
+  const notLowGoalTrap = !o15Eval.isTrap;
   if (notLowGoalTrap && o15ModelProb >= 77 && (ignoreOdds || (effO15Odds >= 1.16 && effO15Odds <= 1.48))) {
-    const consensusO15 = countTrue([
-      poisson.pOver15 >= 77,
-      empO15 >= 74,
-      avgGoals >= 2.45,
-      hfts <= 22 && afts <= 22,
-      recent.recentGoalsAvg >= 2.3,
-      h2h.hasH2H && (h2h.ov25Rate >= 55 || h2h.h2hOver15Rate >= 75),
-    ]);
+    const consensusO15 = Math.max(
+      o15Eval.consensusCount,
+      countTrue([
+        poisson.pOver15 >= 77,
+        o15Eval.empiricalO15Prob >= 75,
+        avgGoals >= 2.45,
+        hfts <= 22 && afts <= 22,
+        recent.recentGoalsAvg >= 2.3,
+        h2h.hasH2H && (h2h.ov25Rate >= 55 || h2h.h2hOver15Rate >= 75),
+      ])
+    );
     pushCandidate({
       market: "Over 1.5",
       option: "Over 1.5",
       bookieOdds: o15Odds,
       fairOdds: fairO15Odds,
-      confidence: Math.min(92, o15ModelProb + h2hGoalBoost * 0.45 + standings.goalsMotivationBoost * 0.6),
+      confidence: Math.min(93, o15ModelProb + h2hGoalBoost * 0.45 + standings.goalsMotivationBoost * 0.6),
       consensusCount: consensusO15,
       contextBonus: h2hGoalBoost + standings.goalsMotivationBoost,
-      risk: consensusO15 >= 2 ? "safe" : "medium",
+      risk: consensusO15 >= 3 ? "safe" : "medium",
       reason: `Poisson ${poisson.lambdaTotal.toFixed(2)} xG (${Math.round(o15ModelProb)}% O1.5 prob)`,
     });
   }
@@ -1274,7 +1183,7 @@ export function extractEligibleMarkets(
     !isDrawRisk &&
     !(awayVenue.lost >= 40) &&
     (!isBothLowGroup || aWin >= 65) &&
-    !isHomeStrong &&
+    !isHomeStrongVenue &&
     !recent.awayIsSlumping &&
     awayFormBoost >= 0 &&
     aWin >= 58 &&
@@ -1575,36 +1484,40 @@ export function extractEligibleMarkets(
     }
   }
 
-  if (
-    raw1XProb >= 74 &&
-    o15ModelProb >= 77 &&
-    poisson.p1XAndOver15 >= 64 &&
-    !recent.homeIsSlumping &&
-    standings.awayEdge < 3 &&
-    notLowGoalTrap
-  ) {
+  const combo1XO15 = evaluateAirtightComboDCAndO15(md, "1X");
+  if (combo1XO15.isSafeAirtight) {
     const base1X = dc1X >= 1.15 ? dc1X : fair1XOdds;
-    const combo1XO15Odds = Number(Math.max(1.36, Math.min(1.85, base1X * 1.15)).toFixed(2));
-    if (ignoreOdds || (combo1XO15Odds >= 1.35 && combo1XO15Odds <= 1.85)) {
-      const consensus1XO15 = countTrue([
-        raw1XProb >= 76,
-        poisson.p1XAndOver15 >= 66,
-        o15ModelProb >= 78,
-        !recent.homeIsSlumping && recent.recentDelta >= 0,
-        standings.homeEdge >= 3,
-      ]);
+    const combo1XO15Odds = Number(Math.max(1.38, Math.min(1.85, base1X * 1.15)).toFixed(2));
+    if (ignoreOdds || (combo1XO15Odds >= 1.38 && combo1XO15Odds <= 1.85)) {
       pushCandidate({
         market: "Combo",
         option: "1X and Over 1.5",
         bookieOdds: dc1X >= 1.15 && o15Odds >= 1.15 ? combo1XO15Odds : 0,
         fairOdds: combo1XO15Odds,
-        confidence: Math.round(
-          Math.min(88, poisson.p1XAndOver15 * 0.48 + (raw1XProb + o15ModelProb) * 0.26)
-        ),
-        consensusCount: consensus1XO15,
+        confidence: Math.round(Math.min(89, combo1XO15.calibratedProb + 12)),
+        consensusCount: combo1XO15.consensusCount,
         contextBonus: standings.homeEdge + h2hHomeBoost,
-        risk: consensus1XO15 >= 3 ? "safe" : "medium",
-        reason: `1X cushion + Over 1.5 synergy (${Math.round(poisson.p1XAndOver15)}% Poisson)`,
+        risk: combo1XO15.consensusCount >= 3 ? "safe" : "medium",
+        reason: `1X cushion + Over 1.5 synergy (${Math.round(combo1XO15.calibratedProb)}% joint prob)`,
+      });
+    }
+  }
+
+  const comboX2O15 = evaluateAirtightComboDCAndO15(md, "X2");
+  if (comboX2O15.isSafeAirtight) {
+    const baseX2 = dcX2 >= 1.15 ? dcX2 : fairX2Odds;
+    const comboX2O15Odds = Number(Math.max(1.4, Math.min(1.9, baseX2 * 1.15)).toFixed(2));
+    if (ignoreOdds || (comboX2O15Odds >= 1.4 && comboX2O15Odds <= 1.9)) {
+      pushCandidate({
+        market: "Combo",
+        option: "X2 and Over 1.5",
+        bookieOdds: dcX2 >= 1.15 && o15Odds >= 1.15 ? comboX2O15Odds : 0,
+        fairOdds: comboX2O15Odds,
+        confidence: Math.round(Math.min(88, comboX2O15.calibratedProb + 12)),
+        consensusCount: comboX2O15.consensusCount,
+        contextBonus: standings.awayEdge + h2hAwayBoost,
+        risk: comboX2O15.consensusCount >= 3 ? "safe" : "medium",
+        reason: `X2 cushion + Over 1.5 synergy (${Math.round(comboX2O15.calibratedProb)}% joint prob)`,
       });
     }
   }
@@ -1648,7 +1561,7 @@ export function extractEligibleMarkets(
     aWin >= 56 &&
     o15ModelProb >= 75 &&
     poisson.pAwayAndOver15 >= 48 &&
-    !isHomeStrong &&
+    !isHomeStrongVenue &&
     !recent.awayIsSlumping
   ) {
     const comboAwayOdds =
@@ -1827,8 +1740,14 @@ export function buildSlip(
     stopAtCeiling?: number;
   }) => {
     for (const item of allCandidates) {
+      if (!isJackpot && chosenLegs.length >= maxLegs) break;
       const m = item.match;
       const c = item.candidate;
+      if (targetMaxOdds <= 4.0 && !isJackpot) {
+        // Strict Tier 1-2 for safe slips; Tier 3 only when high-consensus (>= 4 signals)
+        if (c.leagueTier >= 4) continue;
+        if (c.leagueTier === 3 && (c.consensusCount || 0) < 4) continue;
+      }
       if (!opts.allowLowerTier && c.leagueTier >= 4) continue;
       if (opts.requireConsensus && (c.consensusCount || 0) < 2) continue;
       if (opts.requireBookie && !c.hasBookieOdds) continue;
@@ -1926,8 +1845,8 @@ export function buildSlip(
     });
   }
 
-  // Pass 2A: Tier 4 only when consensus >= 2 and Verified Bookie Odds
-  if (!isJackpot && (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds)) {
+  // Pass 2A: Tier 4 only on higher-odds slips (>= 5x) when consensus >= 2 and Verified Bookie Odds
+  if (!isJackpot && targetMaxOdds > 4.0 && (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds)) {
     runSelectionPass({
       allowLowerTier: true,
       requireConsensus: true,
@@ -1939,18 +1858,7 @@ export function buildSlip(
     });
   }
 
-  // Pass 2B: Emergency pool fallback (only if still below minimum target / leg count)
-  if (!isJackpot && (chosenLegs.length < minLegs || cumulativeOdds < targetMinOdds)) {
-    runSelectionPass({
-      allowLowerTier: true,
-      requireConsensus: false,
-      requireBookie: targetMaxOdds <= 4.0,
-      maxUsageAllowed: maxGlobalUsage,
-      maxLeagueCap: maxPerLeague + 2,
-      maxMarketCap: maxPerMarket + 2,
-      enforceMaxOdds: false,
-    });
-  }
+  // Pass 2B removed: never pad slips with unverified/low-consensus garbage legs on thin slates.
 
   if (isJackpot && cumulativeOdds < targetMinOdds) {
     const maxLegCeiling = targetMinOdds >= 5000 ? 25 : targetMinOdds >= 3000 ? 22 : 19;

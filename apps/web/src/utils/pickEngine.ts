@@ -1,5 +1,11 @@
 import { marketProb } from "./matchUtils";
 import { analyzeMatchOutliers, boostChanceWithOutliers } from "./outlierEngine";
+import {
+  evaluateAirtightDoubleChance,
+  evaluateAirtightOver15,
+  parseH2HMatchHistory,
+  parseRecentMatchHistory,
+} from "./airtightMarketEngine";
 
 export function getRealOdds(match: any, market: string, option: string) {
   if (!match || !market || !option) return null;
@@ -370,9 +376,21 @@ export function getRecommendedMarket(match: any) {
   const totalAvg = toNum(match?.avg) || (hgs || hgc || ags || agc ? (hgs + hgc + ags + agc) / 2 : 0);
   const bttsProfile = avg(hBtts, aBtts, gg), overProfile = avg(hOv2, aOv2, ov25);
 
-  // === 1. FORM & MOMENTUM (Last 5 matches) ===
-  const hFormPts = parseFormPoints(match?.hForm || match?.hRecent);
-  const aFormPts = parseFormPoints(match?.aForm || match?.aRecent);
+  // === 1. FORM & MOMENTUM (Recent matches first, fallback to form string) ===
+  const rHomeHist = parseRecentMatchHistory(
+    match?.H_Recent ?? match?.hRecent ?? match?.h_recent,
+    match?.hForm,
+    String(match?.home || match?.home_team || ""),
+    true
+  );
+  const rAwayHist = parseRecentMatchHistory(
+    match?.A_Recent ?? match?.aRecent ?? match?.a_recent,
+    match?.aForm,
+    String(match?.away || match?.away_team || ""),
+    false
+  );
+  const hFormPts = rHomeHist.count > 0 ? rHomeHist.points : parseFormPoints(match?.hForm || match?.hRecent);
+  const aFormPts = rAwayHist.count > 0 ? rAwayHist.points : parseFormPoints(match?.aForm || match?.aRecent);
   const formDelta = hFormPts - aFormPts;
 
   // === 2. TABLE STANDINGS & TIER CLASS ===
@@ -380,14 +398,23 @@ export function getRecommendedMarket(match: any) {
   const isBothLowTier = (match?.hGrp === "D" || match?.hGrp === "E") && (match?.aGrp === "D" || match?.aGrp === "E");
 
   // === 3. OVER 1.5 GOAL DISTRIBUTION MATRIX ===
+  const o15Eval = evaluateAirtightOver15(match);
+  const dc1xEval = evaluateAirtightDoubleChance(match, "1X");
+  const dcX2Eval = evaluateAirtightDoubleChance(match, "X2");
+  const dc12Eval = evaluateAirtightDoubleChance(match, "12");
   const hgsO15 = pct(match?.hgsOver15), hgcO15 = pct(match?.hgcOver15);
   const agsO15 = pct(match?.agsOver15), agcO15 = pct(match?.agcOver15);
-  const over15Profile = avg(hgsO15, hgcO15, agsO15, agcO15);
+  const over15Profile = o15Eval.empiricalO15Prob > 0 ? o15Eval.empiricalO15Prob : avg(hgsO15, hgcO15, agsO15, agcO15);
 
-  // === 4. HEAD-TO-HEAD HISTORICAL TRENDS ===
-  const h2hH = pct(match?.h2hH), h2hD = pct(match?.h2hD), h2hA = pct(match?.h2hA);
-  const h2hOV = pct(match?.h2hOV), h2hUN = pct(match?.h2hUN);
-  const h2hGG = pct(match?.h2hGG), h2hNG = pct(match?.h2hNG);
+  // === 4. HEAD-TO-HEAD HISTORICAL TRENDS (Supports both H2H_* and h2h*) ===
+  const h2hHist = parseH2HMatchHistory(match);
+  const h2hH = h2hHist.homeWinRate;
+  const h2hD = h2hHist.drawRate;
+  const h2hA = h2hHist.awayWinRate;
+  const h2hOV = h2hHist.ov25Rate;
+  const h2hUN = h2hHist.un25Rate;
+  const h2hGG = h2hHist.ggRate;
+  const h2hNG = h2hHist.ggRate > 0 ? Math.max(0, 100 - h2hHist.ggRate) : pct(match?.H2H_NG ?? match?.h2hNG);
 
   // === 5. SCORELINE DISTRIBUTION MATRIX ===
   const s00 = toNum(match?.score00), s10 = toNum(match?.score10), s11 = toNum(match?.score11);
@@ -472,10 +499,10 @@ export function getRecommendedMarket(match: any) {
     draw > 0 ? createCandidate({ market: "1X2", option: "Draw", label: "1X2 — Draw", prob: draw, opposition: Math.max(home, away), support: (isDrawRisk ? 8 : 0) + (Math.abs(home - away) <= 5 ? 4 : 0), penalty: Math.max(home, away) >= 50 ? 8 : 0, match, reasonTag: "Draw Projected" }) : null,
     away > 0 ? createCandidate({ market: "1X2", option: "Away", label: "1X2 — Away", prob: away, opposition: Math.max(home, draw), support: awayDir, penalty: awayStraightPenalty, match, reasonTag: away >= 65 ? "Dominant Away" : "Form Backed" }) : null,
     
-    // Double Chance — the bedrock for 75%-85% win rate in accumulators and cards
-    dc1X > 0 ? createCandidate({ market: "Double Chance", option: "Home or Draw", label: "DC — 1X", prob: dc1X, opposition: away, support: dc1XSupport, penalty: home < 28 ? 8 : 0, match, reasonTag: isDrawRisk ? "Draw Shield (1X)" : "Safest Prob" }) : null,
-    dc12 > 0 ? createCandidate({ market: "Double Chance", option: "Home or Away", label: "DC — 12", prob: dc12, opposition: draw, support: homeDir + awayDir, penalty: isDrawRisk ? 12 : draw >= 30 ? 8 : 0, match, reasonTag: "Attack Clash (12)" }) : null,
-    dcX2 > 0 ? createCandidate({ market: "Double Chance", option: "Draw or Away", label: "DC — X2", prob: dcX2, opposition: home, support: dcX2Support, penalty: away < 28 ? 8 : 0, match, reasonTag: isDrawRisk ? "Draw Shield (X2)" : "Safest Prob" }) : null,
+    // Double Chance — airtight gating with opponent, venue, recent, and bookie checks
+    dc1X > 0 ? createCandidate({ market: "Double Chance", option: "Home or Draw", label: "DC — 1X", prob: Math.round(dc1xEval.calibratedProb || dc1X), opposition: away, support: dc1XSupport + (dc1xEval.isSafeAirtight ? dc1xEval.consensusCount * 2 : 0), penalty: (home < 28 ? 8 : 0) + (dc1xEval.isTrap ? 18 : 0), match, reasonTag: dc1xEval.isSafeAirtight ? "Airtight 1X" : isDrawRisk ? "Draw Shield (1X)" : "Safest Prob" }) : null,
+    dc12 > 0 ? createCandidate({ market: "Double Chance", option: "Home or Away", label: "DC — 12", prob: Math.round(dc12Eval.calibratedProb || dc12), opposition: draw, support: homeDir + awayDir + (dc12Eval.isSafeAirtight ? 4 : 0), penalty: (isDrawRisk ? 12 : draw >= 30 ? 8 : 0) + (dc12Eval.isTrap ? 16 : 0), match, reasonTag: "Attack Clash (12)" }) : null,
+    dcX2 > 0 ? createCandidate({ market: "Double Chance", option: "Draw or Away", label: "DC — X2", prob: Math.round(dcX2Eval.calibratedProb || dcX2), opposition: home, support: dcX2Support + (dcX2Eval.isSafeAirtight ? dcX2Eval.consensusCount * 2 : 0), penalty: (away < 28 ? 8 : 0) + (dcX2Eval.isTrap ? 18 : 0), match, reasonTag: dcX2Eval.isSafeAirtight ? "Airtight X2" : isDrawRisk ? "Draw Shield (X2)" : "Safest Prob" }) : null,
 
     // Both Teams to Score (BTTS)
     gg > 0 ? createCandidate({ market: "BTTS", option: "Yes", label: "BTTS — Yes", prob: gg, opposition: ng, support: bttsYesSupport, penalty: (failRate >= 36 || cleanSheetRate >= 45) ? 12 : 0, match, reasonTag: "Goals Flowing" }) : null,
@@ -485,8 +512,8 @@ export function getRecommendedMarket(match: any) {
     ov25 > 0 ? createCandidate({ market: "Over 2.5", option: "Yes", label: "Over 2.5", prob: ov25, opposition: un25, support: (overProfile >= 60 ? 4 : 0) + (totalAvg >= 2.7 ? 5 : 0) + (h2hOV >= 60 ? 3 : 0), penalty: (un25 >= 55 || failRate >= 35 || (cleanSheetRate >= 40 && failRate >= 35)) ? 10 : 0, match, reasonTag: "High Value" }) : null,
     un25 > 0 && isUnder25Permitted ? createCandidate({ market: "Under 2.5", option: "Yes", label: "Under 2.5", prob: un25, opposition: ov25, support: (un25 >= 60 ? 5 : 0) + (totalAvg <= 2.1 ? 6 : 0) + (under25ScoreSum >= 55 ? 5 : 0) + (cleanSheetRate >= 35 ? 4 : 0) + (failRate >= 30 ? 3 : 0) + (h2hUN >= 60 ? 3 : 0), penalty: under25Penalty, match, reasonTag: "Defensive Lock" }) : null,
     
-    // Over / Under 1.5 (Consistent 80%+ accumulator builder)
-    o15 > 0 ? createCandidate({ market: "Over 1.5", option: "Yes", label: "Over 1.5", prob: o15, opposition: u15, support: over15Support + 5, penalty: (u15 >= 35 || totalAvg < 1.7) ? 6 : 0, match, reasonTag: "Safest Prob" }) : null,
+    // Over / Under 1.5 (Calibrated via Dixon-Coles + Venue O15 + Recent match totals)
+    (o15 > 0 || o15Eval.calibratedProb > 0) ? createCandidate({ market: "Over 1.5", option: "Yes", label: "Over 1.5", prob: Math.round(o15Eval.calibratedProb || o15), opposition: Math.round(100 - (o15Eval.calibratedProb || o15)), support: over15Support + (o15Eval.isSafeAirtight ? o15Eval.consensusCount * 2 + 4 : 3), penalty: (u15 >= 35 || totalAvg < 1.7 ? 6 : 0) + (o15Eval.isTrap ? 18 : 0), match, reasonTag: o15Eval.isSafeAirtight ? "Airtight O1.5" : "Safest Prob" }) : null,
     u15 > 0 && isUnder25Permitted && (totalAvg > 0 && totalAvg <= 1.65) ? createCandidate({ market: "Over 1.5", option: "No", label: "Under 1.5", prob: u15, opposition: o15, support: (un25 >= 68 ? 4 : 0) + (cleanSheetRate >= 45 ? 6 : 0) + (totalAvg <= 1.6 ? 5 : 0), penalty: overProfile >= 50 ? 15 : 0, match, reasonTag: "Ultra Defensive" }) : null,
     
     // Over / Under 3.5 (Safe cushion against 2-1 / 3-0 upsets)

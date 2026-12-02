@@ -1,4 +1,9 @@
 import { analyzeMatchOutliers } from "./outlierEngine";
+import {
+  evaluateAirtightDoubleChance,
+  evaluateAirtightOver15,
+  evaluateAirtightComboDCAndO15,
+} from "./airtightMarketEngine";
 
 export const FACT = [1, 1, 2, 6, 24, 120, 720];
 
@@ -148,12 +153,24 @@ export function getDoubleChanceOdds(rawOdds: any) {
  *   1. +EV picks (ev > 0 AND ourProb >= 0.58) — sorted by score
  *   2. Fallback: no +EV found → highest-probability pick (ourProb >= 0.72 only)
  */
-function getBestEVOption(options: any[]): any | null {
-  const MIN_ODDS = 1.34;
+function resolveMinOddsForOption(o: any): number {
+  if (!o) return 1.34;
+  if (o.market === "Double Chance") {
+    return o.selection === "12" ? 1.26 : 1.22;
+  }
+  if (o.market === "O/U 1.5" && o.selection === "Over 1.5") {
+    return 1.22;
+  }
+  if (o.market === "Combo") {
+    return 1.38;
+  }
+  return 1.34;
+}
 
-  // Only consider options with valid bookmaker odds
+function getBestEVOption(options: any[]): any | null {
+  // Lower min odds to 1.22 specifically for airtight Double Chance (1X/X2) and Over 1.5
   const withOdds = options.filter(
-    (o) => o && Number.isFinite(o.odds) && o.odds >= MIN_ODDS
+    (o) => o && !o.blocked && Number.isFinite(o.odds) && o.odds >= resolveMinOddsForOption(o)
   );
 
   if (withOdds.length === 0) return null;
@@ -253,11 +270,20 @@ export function computeDerivedPickFromStats(input: any) {
   const pDraw = clamp01(probs.draw + outlier.drawProbBoost / 120);
   const pAway = clamp01(probs.away + h2hAwayBoost + outlier.awayProbBoost / 120);
 
-  const p1X = clamp01(pHome + pDraw + (outlier.homeTrapPenalty > 0 ? 0.02 : 0));
-  const p12 = clamp01(pHome + pAway);
-  const pX2 = clamp01(pDraw + pAway + (outlier.awayTrapPenalty > 0 ? 0.02 : 0));
+  const dc1xEval = evaluateAirtightDoubleChance(input, "1X");
+  const dcX2Eval = evaluateAirtightDoubleChance(input, "X2");
+  const dc12Eval = evaluateAirtightDoubleChance(input, "12");
+  const o15Eval = evaluateAirtightOver15(input);
+  const combo1xO15 = evaluateAirtightComboDCAndO15(input, "1X");
+  const comboX2O15 = evaluateAirtightComboDCAndO15(input, "X2");
+
+  const p1X = clamp01((clamp01(pHome + pDraw) * 0.55) + ((dc1xEval.calibratedProb / 100) * 0.45));
+  const p12 = clamp01((clamp01(pHome + pAway) * 0.55) + ((dc12Eval.calibratedProb / 100) * 0.45));
+  const pX2 = clamp01((clamp01(pDraw + pAway) * 0.55) + ((dcX2Eval.calibratedProb / 100) * 0.45));
+  const pOver15Calibrated = clamp01((pOver15 * 0.45) + ((o15Eval.calibratedProb / 100) * 0.55));
 
   const dcOdds = getDoubleChanceOdds(rawOdds);
+  const over15OddsVal = Number(rawOdds?.over15) || 0;
 
   // All market options
   const allOptions = [
@@ -265,16 +291,33 @@ export function computeDerivedPickFromStats(input: any) {
     { market: "1X2", selection: "Home", pickLabel: "1X2 - Home", p: outlier.homeTrapPenalty > 0 ? pHome * 0.92 : pHome, odds: Number(rawOdds?.home) || 0 },
     { market: "1X2", selection: "Draw", pickLabel: "1X2 - Draw", p: pDraw, odds: Number(rawOdds?.draw) || 0 },
     { market: "1X2", selection: "Away", pickLabel: "1X2 - Away", p: outlier.awayTrapPenalty > 0 ? pAway * 0.92 : pAway, odds: Number(rawOdds?.away) || 0 },
-    // Double Chance
-    { market: "Double Chance", selection: "1X", pickLabel: "Double Chance - 1X", p: p1X, odds: dcOdds.h1x },
-    { market: "Double Chance", selection: "12", pickLabel: "Double Chance - 12", p: p12, odds: dcOdds.h12 },
-    { market: "Double Chance", selection: "X2", pickLabel: "Double Chance - X2", p: pX2, odds: dcOdds.hx2 },
+    // Double Chance (strictly trap-filtered)
+    { market: "Double Chance", selection: "1X", pickLabel: "Double Chance - 1X", p: p1X, odds: dcOdds.h1x, blocked: dc1xEval.isTrap },
+    { market: "Double Chance", selection: "12", pickLabel: "Double Chance - 12", p: p12, odds: dcOdds.h12, blocked: dc12Eval.isTrap },
+    { market: "Double Chance", selection: "X2", pickLabel: "Double Chance - X2", p: pX2, odds: dcOdds.hx2, blocked: dcX2Eval.isTrap },
     // O/U 2.5
     { market: "O/U 2.5", selection: "Over 2.5", pickLabel: "Over 2.5", p: pOver25, odds: Number(rawOdds?.over25) || 0 },
     { market: "O/U 2.5", selection: "Under 2.5", pickLabel: "Under 2.5", p: pUnder25, odds: Number(rawOdds?.under25) || 0 },
-    // O/U 1.5
-    { market: "O/U 1.5", selection: "Over 1.5", pickLabel: "Over 1.5", p: pOver15, odds: Number(rawOdds?.over15) || 0 },
-    { market: "O/U 1.5", selection: "Under 1.5", pickLabel: "Under 1.5", p: pUnder15, odds: Number(rawOdds?.under15) || 0 },
+    // O/U 1.5 (strictly trap-filtered)
+    { market: "O/U 1.5", selection: "Over 1.5", pickLabel: "Over 1.5", p: pOver15Calibrated, odds: over15OddsVal, blocked: o15Eval.isTrap },
+    { market: "O/U 1.5", selection: "Under 1.5", pickLabel: "Under 1.5", p: clamp01(1 - pOver15Calibrated), odds: Number(rawOdds?.under15) || 0 },
+    // Combo DC + Over 1.5 (when both DC & O1.5 are airtight and odds exist)
+    {
+      market: "Combo",
+      selection: "1X & Over 1.5",
+      pickLabel: "1X & Over 1.5",
+      p: combo1xO15.calibratedProb / 100,
+      odds: dcOdds.h1x > 1.05 && over15OddsVal > 1.05 ? Number((dcOdds.h1x * 1.15).toFixed(2)) : 0,
+      blocked: !combo1xO15.isSafeAirtight,
+    },
+    {
+      market: "Combo",
+      selection: "X2 & Over 1.5",
+      pickLabel: "X2 & Over 1.5",
+      p: comboX2O15.calibratedProb / 100,
+      odds: dcOdds.hx2 > 1.05 && over15OddsVal > 1.05 ? Number((dcOdds.hx2 * 1.15).toFixed(2)) : 0,
+      blocked: !comboX2O15.isSafeAirtight,
+    },
     // BTTS
     { market: "BTTS", selection: "Yes", pickLabel: "BTTS - Yes", p: pBtts, odds: Number(rawOdds?.bttsYes) || 0 },
     { market: "BTTS", selection: "No", pickLabel: "BTTS - No", p: pBttsNo, odds: Number(rawOdds?.bttsNo) || 0 }

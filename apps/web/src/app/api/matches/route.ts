@@ -3,6 +3,8 @@ import sql from "@/app/api/utils/sql";
 import { auth } from "@/auth";
 import { computeIntelligence } from "@/utils/intelligenceEngine";
 import { getRecommendedMarket, parsePredictedScore, getOddsForRecommendation } from "@/utils/pickEngine";
+import { getTeamStatsForMatches } from "@/lib/teamStatsCache";
+import { evaluateAirtightOver15 } from "@/utils/airtightMarketEngine";
 import { deriveDoubleChance, deriveOverUnder } from "@/app/api/utils/oddsMath";
 import { getMatchesCacheVersion, parseFtScore } from "@/lib/settlement";
 import { isDatabaseOutageError, reportIssueToTelegram } from "@/lib/errorAlert";
@@ -1285,19 +1287,32 @@ async function getCachedMatchesPayload(includeAll = false, forceRefresh = false)
       };
     }
 
+    const teamStatsMap = await getTeamStatsForMatches(sql, base.matches).catch(() => new Map());
     const enrichedMatches = base.matches.map((m) => {
-      const recommended = getRecommendedMarket(m);
+      const homeKey = String(m?.home || m?.home_team || "").trim().toLowerCase();
+      const awayKey = String(m?.away || m?.away_team || "").trim().toLowerCase();
+      const homeTeamStats = m?.homeTeamStats ?? teamStatsMap.get(homeKey) ?? null;
+      const awayTeamStats = m?.awayTeamStats ?? teamStatsMap.get(awayKey) ?? null;
+      const hydrated = {
+        ...m,
+        homeTeamStats,
+        awayTeamStats,
+      };
+      const o15Eval = evaluateAirtightOver15(hydrated);
+      const ov15 = m?.ov15 || Math.round(o15Eval.calibratedProb);
+      const matchWithO15 = { ...hydrated, ov15 };
+      const recommended = getRecommendedMarket(matchWithO15);
       const predictedScore = parsePredictedScore(m?.cScore || m?.predictedScore);
       const pickOdds = recommended
-        ? getOddsForRecommendation(m, recommended, m?.pick || m?.guide || "")
+        ? getOddsForRecommendation(matchWithO15, recommended, m?.pick || m?.guide || "")
         : null;
       return {
-        ...m,
+        ...matchWithO15,
         recommended,
         predictedScore,
         pickOdds,
         valueEdge: recommended?.valueEdge,
-        intelligence: computeIntelligence(m, "admin"),
+        intelligence: computeIntelligence(matchWithO15, "admin"),
       };
     });
 

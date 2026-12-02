@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { analyzeMatchOutliers, boostChanceWithOutliers } from "./outlierEngine";
+import { evaluateAirtightDoubleChance, evaluateAirtightOver15 } from "./airtightMarketEngine";
 
 export function bestPickFromMatch(m, style = "balanced") {
   const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -174,11 +175,12 @@ export function marketProb(m, market, option) {
   }
 
   if (market === "Over 1.5") {
+    const o15Eval = evaluateAirtightOver15(m);
     const direct = Number(m?.ov15);
     const p =
       Number.isFinite(direct) && direct > 0
-        ? direct
-        : approxOverProbFromAvg(m?.avg, 1.5);
+        ? Math.round(direct * 0.45 + o15Eval.calibratedProb * 0.55)
+        : Math.round(o15Eval.calibratedProb) || approxOverProbFromAvg(m?.avg, 1.5);
     if (option === "Yes") return p || 0;
     if (option === "No") return p ? 100 - p : 0;
   }
@@ -438,19 +440,21 @@ export function pickBestSelectionForMatch(m, style, prefs) {
     };
 
     if (prefs?.autoDoubleChanceOptions?.homeDraw) {
-      const p = home + draw;
-      if (p >= t.dc)
+      const dc1x = evaluateAirtightDoubleChance(m, "1X");
+      const p = Math.round(dc1x.calibratedProb || home + draw);
+      if (p >= t.dc && !dc1x.isTrap)
         candidates.push({
           selectedMarket: "Double Chance",
           selectedOption: "Home or Draw",
           prob: p,
-          score: dcScore(p, "Home or Draw"),
+          score: dcScore(p, "Home or Draw") + (dc1x.isSafeAirtight ? 4 : 0),
         });
     }
 
     if (prefs?.autoDoubleChanceOptions?.homeAway) {
-      const p = home + away;
-      if (p >= t.dc)
+      const dc12 = evaluateAirtightDoubleChance(m, "12");
+      const p = Math.round(dc12.calibratedProb || home + away);
+      if (p >= t.dc && !dc12.isTrap && draw <= 18)
         candidates.push({
           selectedMarket: "Double Chance",
           selectedOption: "Home or Away",
@@ -460,13 +464,14 @@ export function pickBestSelectionForMatch(m, style, prefs) {
     }
 
     if (prefs?.autoDoubleChanceOptions?.drawAway) {
-      const p = draw + away;
-      if (p >= t.dc)
+      const dcX2 = evaluateAirtightDoubleChance(m, "X2");
+      const p = Math.round(dcX2.calibratedProb || draw + away);
+      if (p >= t.dc && !dcX2.isTrap)
         candidates.push({
           selectedMarket: "Double Chance",
           selectedOption: "Draw or Away",
           prob: p,
-          score: dcScore(p, "Draw or Away"),
+          score: dcScore(p, "Draw or Away") + (dcX2.isSafeAirtight ? 4 : 0),
         });
     }
   }
@@ -482,8 +487,10 @@ export function pickBestSelectionForMatch(m, style, prefs) {
       const market = `Over ${sel.line}`;
       const option = sel.type === "over" ? "Yes" : "No";
       const p = marketProb(m, market, option);
+      const isO15Trapped =
+        Number(sel.line) === 1.5 && sel.type === "over" && evaluateAirtightOver15(m).isTrap;
 
-      if (p >= t.ou) {
+      if (p >= t.ou && !isO15Trapped) {
         candidates.push({
           selectedMarket: market,
           selectedOption: option,

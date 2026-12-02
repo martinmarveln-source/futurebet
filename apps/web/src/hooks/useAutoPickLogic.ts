@@ -283,12 +283,11 @@ export function useAutoPickLogic({
            const vol = ["cup", "copa", "pokal", "efl", "fa", "coppa", "trophy", "supercopa"];
            if (vol.some(v => l.toLowerCase().includes(v))) return false;
          }
-         // Phase 4: Streaks (Require W or D in last 2)
+         // Phase 4: Streaks (Require W in recent form or recent match history)
          if (autoStreak) {
-           const hR = String(m.hRecent || "").toUpperCase();
-           const aR = String(m.aRecent || "").toUpperCase();
-           // Example: "W L W" -> we check if they have at least one W in recent
-           if (!hR.includes("W") && !aR.includes("W")) return false;
+           const hR = String(m.hForm || m.hRecent || m.H_Recent || "").toUpperCase();
+           const aR = String(m.aForm || m.aRecent || m.A_Recent || "").toUpperCase();
+           if (!hR.includes("W") && !aR.includes("W") && !m.H_Recent && !m.A_Recent) return false;
          }
          return true;
       })

@@ -4,6 +4,7 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import useUser from "@/utils/useUser";
+import { parseRecentMatchHistory } from "@/utils/airtightMarketEngine";
 import useUserPermissions from "@/hooks/useUserPermissions";
 import {
   X,
@@ -2674,14 +2675,28 @@ export default function TeamComparisonModal({
   }, [leagueTable]);
 
   const homeFormChars = React.useMemo(() => {
-    const raw = String(match.hForm || match.H_Recent || match.hRecent || "").toUpperCase().replace(/[^WDL]/g, "");
+    const parsed = parseRecentMatchHistory(
+      match.H_Recent ?? match.hRecent ?? match.h_recent,
+      match.hForm,
+      String(match.home || match.home_team || ""),
+      true
+    );
+    if (parsed.formString) return parsed.formString.slice(0, 5).split("");
+    const raw = String(match.hForm || "").toUpperCase().replace(/[^WDL]/g, "");
     return raw.slice(-5).split("");
-  }, [match.hForm, match.H_Recent, match.hRecent]);
+  }, [match.hForm, match.H_Recent, match.hRecent, match.h_recent, match.home, match.home_team]);
 
   const awayFormChars = React.useMemo(() => {
-    const raw = String(match.aForm || match.A_Recent || match.aRecent || "").toUpperCase().replace(/[^WDL]/g, "");
+    const parsed = parseRecentMatchHistory(
+      match.A_Recent ?? match.aRecent ?? match.a_recent,
+      match.aForm,
+      String(match.away || match.away_team || ""),
+      false
+    );
+    if (parsed.formString) return parsed.formString.slice(0, 5).split("");
+    const raw = String(match.aForm || "").toUpperCase().replace(/[^WDL]/g, "");
     return raw.slice(-5).split("");
-  }, [match.aForm, match.A_Recent, match.aRecent]);
+  }, [match.aForm, match.A_Recent, match.aRecent, match.a_recent, match.away, match.away_team]);
 
   const addMatch = useBetslipStore((state) => state.addMatch);
   const removeMatch = useBetslipStore((state) => state.removeMatch);

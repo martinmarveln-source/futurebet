@@ -5,6 +5,8 @@
  * computes the best side using GP, stats, H2H, and form.
  */
 
+import { evaluateAirtightDoubleChance, evaluateAirtightOver15 } from "./airtightMarketEngine";
+
 export const MARKET_OPTIONS = [
   { key: "",               label: "All Markets" },
   { key: "1X2",            label: "1X2" },
@@ -106,6 +108,20 @@ function computeBTTS(m) {
 }
 
 function computeOU(m, line) {
+  if (line === 1.5) {
+    const o15Eval = evaluateAirtightOver15(m);
+    const over = !o15Eval.isTrap || o15Eval.calibratedProb >= 66;
+    const odds = over
+      ? (o15Eval.hasBookieOdds ? o15Eval.bookieOdds : null)
+      : (toNum(m?.u15Odds) > 1 ? toNum(m?.u15Odds) : null);
+    const lbl = over ? "Over 1.5" : "Under 1.5";
+    const prob = over ? Math.round(o15Eval.calibratedProb) : Math.round(100 - o15Eval.calibratedProb);
+    const rating = over
+      ? Math.round(o15Eval.empiricalO15Prob || o15Eval.calibratedProb)
+      : Math.round(100 - (o15Eval.empiricalO15Prob || o15Eval.calibratedProb));
+    return { market: "O/U 1.5", option: lbl, label: lbl, prob, odds, hasOdds: !!odds, rating };
+  }
+
   const ov25P = toPct(m?.ov25) / 100;
   const lam = ov25P > 0 ? inferLambda(ov25P) : 1.8;
   
@@ -175,23 +191,39 @@ function computeOU(m, line) {
 }
 
 function computeDC(m) {
-  const hp = toPct(m?.homeWin??m?.hWin), dp = toPct(m?.draw??m?.hDraw), ap = toPct(m?.awayWin??m?.aWin);
-  const h = toNum(m?.homeOdds), d = toNum(m?.drawOdds), a = toNum(m?.awayOdds);
-  const hWin = toPct(m?.hWin), aLost = toPct(m?.aLost), hDraw = toPct(m?.hDraw), aDraw = toPct(m?.aDraw), hLost = toPct(m?.hLost), aWin = toPct(m?.aWin);
-  
-  let dcOdds = { h1x:null, h12:null, hx2:null };
-  if (h>1&&d>1&&a>1) {
-    const mg = 1/h+1/d+1/a, t1=(1/h)/mg, tX=(1/d)/mg, t2=(1/a)/mg, M=1.05;
-    dcOdds = { h1x:1/((t1+tX)*M), h12:1/((t1+t2)*M), hx2:1/((tX+t2)*M) };
-  }
+  const eval1X = evaluateAirtightDoubleChance(m, "1X");
+  const eval12 = evaluateAirtightDoubleChance(m, "12");
+  const evalX2 = evaluateAirtightDoubleChance(m, "X2");
+
   const opts = [
-    { option:"1X", label:"Home or Draw", prob:Math.min(100,hp+dp), score:Math.min(100,hp+dp), odds:dcOdds.h1x, rating: ((hWin+hDraw)+(aLost+aDraw))/2 },
-    { option:"12", label:"Home or Away", prob:Math.min(100,hp+ap), score:Math.min(100,hp+ap), odds:dcOdds.h12, rating: ((hWin+hLost)+(aWin+aLost))/2 },
-    { option:"X2", label:"Draw or Away", prob:Math.min(100,dp+ap), score:Math.min(100,dp+ap), odds:dcOdds.hx2, rating: ((hLost+hDraw)+(aWin+aDraw))/2 },
+    {
+      option: "1X",
+      label: "Home or Draw",
+      prob: Math.round(eval1X.calibratedProb),
+      score: eval1X.calibratedProb - (eval1X.isTrap ? 18 : 0) + eval1X.consensusCount * 1.8,
+      odds: eval1X.hasBookieOdds ? eval1X.bookieOdds : null,
+      rating: Math.round(eval1X.calibratedProb),
+    },
+    {
+      option: "12",
+      label: "Home or Away",
+      prob: Math.round(eval12.calibratedProb),
+      score: eval12.calibratedProb - (eval12.isTrap ? 22 : 0) + eval12.consensusCount * 1.5,
+      odds: eval12.hasBookieOdds ? eval12.bookieOdds : null,
+      rating: Math.round(eval12.calibratedProb),
+    },
+    {
+      option: "X2",
+      label: "Draw or Away",
+      prob: Math.round(evalX2.calibratedProb),
+      score: evalX2.calibratedProb - (evalX2.isTrap ? 18 : 0) + evalX2.consensusCount * 1.8,
+      odds: evalX2.hasBookieOdds ? evalX2.bookieOdds : null,
+      rating: Math.round(evalX2.calibratedProb),
+    },
   ];
   const w = best(opts);
-  const finalOdds = w.odds&&w.odds>1?w.odds:null;
-  return { market:"Double Chance", option:w.option, label:w.label, prob:Math.round(w.prob), odds:finalOdds, hasOdds:!!finalOdds, rating: Math.round(w.rating) };
+  const finalOdds = w.odds && w.odds > 1 ? w.odds : null;
+  return { market: "Double Chance", option: w.option, label: w.label, prob: w.prob, odds: finalOdds, hasOdds: !!finalOdds, rating: w.rating };
 }
 
 export function computeMarketViewPick(match, market) {

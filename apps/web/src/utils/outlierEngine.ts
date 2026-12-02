@@ -50,55 +50,33 @@ function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
 }
 
-function parseFormPoints(formRaw: unknown, recentRaw?: unknown): {
+import {
+  parseRecentMatchHistory,
+  parseH2HMatchHistory,
+  computeDeViggedMarket,
+  evaluateAirtightDoubleChance,
+  evaluateAirtightOver15,
+} from "./airtightMarketEngine";
+
+function parseFormPoints(
+  formRaw: unknown,
+  recentRaw?: unknown,
+  teamName = "",
+  isHomePerspective = true
+): {
   points: number;
   count: number;
   losses: number;
   avgRecentGoals: number;
   recentHighScoringRate: number;
 } {
-  const wdl = String(formRaw || "")
-    .toUpperCase()
-    .replace(/[^WDL]/g, "")
-    .slice(-5);
-
-  let chars = wdl.split("").filter(Boolean);
-  if (chars.length === 0 && recentRaw) {
-    const matches = String(recentRaw).toUpperCase().match(/\(([WDL])\)/g) || [];
-    chars = matches.slice(0, 5).map((m) => m.replace(/[()]/g, ""));
-  }
-
-  let points = 0;
-  let losses = 0;
-  for (const ch of chars) {
-    if (ch === "W") points += 3;
-    else if (ch === "D") points += 1;
-    else if (ch === "L") losses += 1;
-  }
-
-  let goalSum = 0;
-  let scoreCount = 0;
-  let over25Count = 0;
-  const recentStr = String(recentRaw || "");
-  if (recentStr) {
-    const scoreTokens = recentStr.match(/\b(\d+)\s*[:\-]\s*(\d+)\b/g) || [];
-    for (const tok of scoreTokens.slice(0, 5)) {
-      const m = tok.match(/^(\d+)\s*[:\-]\s*(\d+)$/);
-      if (m) {
-        const tot = Number(m[1]) + Number(m[2]);
-        goalSum += tot;
-        if (tot >= 3) over25Count += 1;
-        scoreCount += 1;
-      }
-    }
-  }
-
+  const parsed = parseRecentMatchHistory(recentRaw, formRaw, teamName, isHomePerspective);
   return {
-    points,
-    count: chars.length,
-    losses,
-    avgRecentGoals: scoreCount > 0 ? goalSum / scoreCount : 0,
-    recentHighScoringRate: scoreCount > 0 ? (over25Count / scoreCount) * 100 : 0,
+    points: parsed.points,
+    count: parsed.count,
+    losses: parsed.losses,
+    avgRecentGoals: parsed.source === "recent" ? parsed.recentGF + parsed.recentGA : 0,
+    recentHighScoringRate: parsed.matchOver25Rate,
   };
 }
 
@@ -147,8 +125,18 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   const { homePos, awayPos } = parseTablePair(m);
   const posGap = homePos && awayPos ? awayPos - homePos : 0;
 
-  const homeForm = parseFormPoints(m.hForm ?? m.hRecent, m.H_Recent ?? m.hRecent);
-  const awayForm = parseFormPoints(m.aForm ?? m.aRecent, m.A_Recent ?? m.aRecent);
+  const homeForm = parseFormPoints(
+    m.hForm ?? m.hRecent,
+    m.H_Recent ?? m.hRecent ?? m.h_recent,
+    String(m.home || m.home_team || ""),
+    true
+  );
+  const awayForm = parseFormPoints(
+    m.aForm ?? m.aRecent,
+    m.A_Recent ?? m.aRecent ?? m.a_recent,
+    String(m.away || m.away_team || ""),
+    false
+  );
   const hasBothForms = homeForm.count >= 3 && awayForm.count >= 3;
   const formGap = hasBothForms ? homeForm.points - awayForm.points : 0;
 
@@ -167,11 +155,12 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   const gg = pctNorm(m.gg);
   const ov25 = pctNorm(m.ov25);
 
-  const h2hGP = toNum(m.H2H_GP ?? m.h2hGP);
-  const h2hH = normRate(toNum(m.H2H_H ?? m.h2hH), h2hGP);
-  const h2hA = normRate(toNum(m.H2H_A ?? m.h2hA), h2hGP);
-  const h2hOV = normRate(toNum(m.H2H_OV ?? m.h2hOV), h2hGP);
-  const h2hGG = normRate(toNum(m.H2H_GG ?? m.h2hGG), h2hGP);
+  const h2hParsed = parseH2HMatchHistory(m);
+  const h2hGP = h2hParsed.gp;
+  const h2hH = h2hParsed.homeWinRate;
+  const h2hA = h2hParsed.awayWinRate;
+  const h2hOV = h2hParsed.ov25Rate;
+  const h2hGG = h2hParsed.ggRate;
 
   let chanceBoost = 0;
   let ratingBoost = 0;
@@ -316,6 +305,7 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   }
 
   // 7. Bookmaker Mispricing Outlier (+EV divergence, capped against model overconfidence)
+  const devig = computeDeViggedMarket(m);
   const evChecks = [
     { prob: homeWin + homeProbBoost, odds: toNum(m.homeOdds ?? m.home_odds) },
     { prob: awayWin + awayProbBoost, odds: toNum(m.awayOdds ?? m.away_odds) },
@@ -324,6 +314,12 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
   ];
   let bestValueEdge = 0;
   let suspectModelOverreach = false;
+  if (
+    (devig.implied1X > 0 && homeWin + draw - devig.implied1X >= 14) ||
+    (devig.impliedX2 > 0 && awayWin + draw - devig.impliedX2 >= 14)
+  ) {
+    suspectModelOverreach = true;
+  }
   for (const chk of evChecks) {
     if (chk.odds > 1.25 && chk.prob >= 54) {
       const edgePct = chk.prob - 100 / chk.odds;
@@ -415,17 +411,31 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
 
     if (mkt.includes("double chance") || mkt === "dc") {
       if (opt.includes("home or draw") || opt === "1x") {
-        // Double chance absorbs upset draw traps softly while keeping home outlier upside
+        const dc1x = evaluateAirtightDoubleChance(m, "1X");
         const safeDelta = homeTrapPenalty > 0 ? Math.max(0, homeProbBoost * 0.35 + 2) : homeProbBoost * 0.7;
-        return { probDelta: safeDelta, scoreDelta: safeDelta * 1.1, isTrap: false };
+        return {
+          probDelta: dc1x.isTrap ? Math.min(0, safeDelta - 8) : safeDelta,
+          scoreDelta: dc1x.isTrap ? -8 : safeDelta * 1.1,
+          isTrap: false,
+        };
       }
       if (opt.includes("draw or away") || opt === "x2") {
+        const dcX2 = evaluateAirtightDoubleChance(m, "X2");
         const safeDelta = awayTrapPenalty > 0 ? Math.max(0, awayProbBoost * 0.35 + 2) : awayProbBoost * 0.7;
-        return { probDelta: safeDelta, scoreDelta: safeDelta * 1.1, isTrap: false };
+        return {
+          probDelta: dcX2.isTrap ? Math.min(0, safeDelta - 8) : safeDelta,
+          scoreDelta: dcX2.isTrap ? -8 : safeDelta * 1.1,
+          isTrap: false,
+        };
       }
       if (opt.includes("home or away") || opt === "12") {
+        const dc12 = evaluateAirtightDoubleChance(m, "12");
         const delta = Math.max(homeProbBoost, awayProbBoost) * 0.45 - drawProbBoost * 0.6;
-        return { probDelta: delta, scoreDelta: delta, isTrap: drawProbBoost > 0 };
+        return {
+          probDelta: dc12.isTrap ? Math.min(0, delta - 6) : delta,
+          scoreDelta: dc12.isTrap ? -8 : delta,
+          isTrap: dc12.isTrap || drawProbBoost > 0,
+        };
       }
     }
 
@@ -438,8 +448,12 @@ export function analyzeMatchOutliers(rawInput: any): OutlierAnalysis {
 
     if (mkt.includes("over") || (mkt.includes("o/u") && opt.includes("over"))) {
       const isO15 = mkt.includes("1.5") || opt.includes("1.5");
-      const delta = isO15 ? overProbBoost * 0.65 : overProbBoost;
-      return { probDelta: delta, scoreDelta: delta * 1.15, isTrap: false };
+      if (isO15) {
+        const o15Eval = evaluateAirtightOver15(m);
+        const delta = o15Eval.isTrap ? Math.min(0, overProbBoost * 0.5 - 8) : overProbBoost * 0.65;
+        return { probDelta: delta, scoreDelta: o15Eval.isTrap ? -10 : delta * 1.15, isTrap: o15Eval.isTrap };
+      }
+      return { probDelta: overProbBoost, scoreDelta: overProbBoost * 1.15, isTrap: false };
     }
 
     if (mkt.includes("under") || (mkt.includes("o/u") && opt.includes("under"))) {

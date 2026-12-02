@@ -8,6 +8,7 @@ import {
   normalizeLegMarketOption,
 } from "@/lib/gemini";
 import { analyzeMatchOutliers } from "@/utils/outlierEngine";
+import { evaluateAirtightDoubleChance, evaluateAirtightOver15 } from "@/utils/airtightMarketEngine";
 import { getTeamStatsForMatches } from "@/lib/teamStatsCache";
 import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
@@ -41,7 +42,11 @@ function getAllInRangeMarkets(r: any, minOdds: number, maxOdds: number): Candida
   const ng = toPct(r.ng) || (gg > 0 ? 100 - gg : 0);
   const ov25 = toPct(r.ov25);
   const un25 = toPct(r.un25) || (ov25 > 0 ? 100 - ov25 : 0);
-  const ov15 = ov25 > 0 ? Math.min(92, ov25 + 22) : 0;
+  const dc1xEval = evaluateAirtightDoubleChance(r, "1X");
+  const dcX2Eval = evaluateAirtightDoubleChance(r, "X2");
+  const dc12Eval = evaluateAirtightDoubleChance(r, "12");
+  const o15Eval = evaluateAirtightOver15(r);
+  const ov15 = Math.round(o15Eval.calibratedProb);
   const ov35 = ov25 > 0 ? Math.max(12, ov25 - 22) : 0;
   const un35 = ov35 > 0 ? 100 - ov35 : 0;
 
@@ -49,10 +54,18 @@ function getAllInRangeMarkets(r: any, minOdds: number, maxOdds: number): Candida
     { market: "1X2", option: "Home Win", odds: Number(r.homeOdds), prob: hw },
     { market: "1X2", option: "Draw", odds: Number(r.drawOdds), prob: dr },
     { market: "1X2", option: "Away Win", odds: Number(r.awayOdds), prob: aw },
-    { market: "Double Chance", option: "Home Win or Draw", odds: Number(r.dc1X), prob: hw + dr },
-    { market: "Double Chance", option: "Draw or Away Win", odds: Number(r.dcX2), prob: dr + aw },
-    { market: "Double Chance", option: "Home Win or Away Win", odds: Number(r.dc12), prob: hw + aw },
-    { market: "O/U 1.5", option: "Over 1.5", odds: Number(r.o15Odds), prob: ov15 },
+    ...(!dc1xEval.isTrap
+      ? [{ market: "Double Chance", option: "Home Win or Draw", odds: Number(r.dc1X), prob: Math.round(dc1xEval.calibratedProb) }]
+      : []),
+    ...(!dcX2Eval.isTrap
+      ? [{ market: "Double Chance", option: "Draw or Away Win", odds: Number(r.dcX2), prob: Math.round(dcX2Eval.calibratedProb) }]
+      : []),
+    ...(!dc12Eval.isTrap && dr <= 18
+      ? [{ market: "Double Chance", option: "Home Win or Away Win", odds: Number(r.dc12), prob: Math.round(dc12Eval.calibratedProb) }]
+      : []),
+    ...(!o15Eval.isTrap
+      ? [{ market: "O/U 1.5", option: "Over 1.5", odds: Number(r.o15Odds), prob: ov15 }]
+      : []),
     { market: "O/U 2.5", option: "Over 2.5", odds: Number(r.o25Odds), prob: ov25 },
     { market: "O/U 2.5", option: "Under 2.5", odds: Number(r.u25Odds), prob: un25 },
     { market: "O/U 3.5", option: "Over 3.5", odds: Number(r.o35Odds), prob: ov35 },

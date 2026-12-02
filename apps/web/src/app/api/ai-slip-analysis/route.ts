@@ -7,6 +7,7 @@ import {
   normalizeLegMarketOption,
 } from "@/lib/gemini";
 import { analyzeMatchOutliers } from "@/utils/outlierEngine";
+import { evaluateAirtightDoubleChance, evaluateAirtightOver15 } from "@/utils/airtightMarketEngine";
 import { getTeamStatsForMatches } from "@/lib/teamStatsCache";
 import { getUserTierSnapshot, createSuspendedResponse } from "@/lib/userTierCache";
 
@@ -67,8 +68,10 @@ function resolveModelProbForMarket(m: any, market: string, option: string): numb
     if (opt.includes("under") && un25 > 0) return applyOutlier(un25);
     if (ov25 > 0) return applyOutlier(ov25);
   }
-  if ((mkt.includes("1.5") || opt.includes("1.5")) && ov25 > 0) {
-    return applyOutlier(opt.includes("over") ? Math.min(92, Math.round(ov25 + 22)) : Math.max(15, Math.round(100 - (ov25 + 22))));
+  if (mkt.includes("1.5") || opt.includes("1.5")) {
+    const o15Eval = evaluateAirtightOver15(m);
+    const p = Math.round(o15Eval.calibratedProb);
+    return applyOutlier(opt.includes("over") ? p : Math.max(10, 100 - p));
   }
   if (mkt.includes("1x2") || mkt.includes("result")) {
     if (opt.includes("home") && hw > 0) return applyOutlier(hw);

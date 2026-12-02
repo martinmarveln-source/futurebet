@@ -3,6 +3,7 @@
 import { toast } from "sonner";
 import { useState, useCallback, useMemo, useEffect, memo, useRef } from "react";
 import { createPortal } from "react-dom";
+import { evaluateAirtightOver15 } from "@/utils/airtightMarketEngine";
 import {
   Brain,
   BarChart3,
@@ -572,7 +573,7 @@ function PrimaryMarketContext({
     ];
   } else if (mkt === "Over 1.5" || mkt === "Under 1.5") {
     title = "Over / Under 1.5";
-    const o15p = match.ov15 || avg(match.hgsOver15, match.agsOver15);
+    const o15p = match.ov15 || Math.round(evaluateAirtightOver15(match).calibratedProb);
     options = [
       { label: "Over", prob: pct(o15p), odds: match.o15Odds },
       { label: "Under", prob: 100 - pct(o15p), odds: match.u15Odds },

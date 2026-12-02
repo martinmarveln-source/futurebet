@@ -141,14 +141,16 @@ export async function GET(request: Request) {
           const rawData: Record<string, string> = {};
           Object.entries(COL).forEach(([k, i]) => { rawData[k] = row[i] || ""; });
 
-          // Derive Double Chance
-          const hOdds = Number(rawData.homeOdds) || Number(rawData.hWin) || 0;
-          const dOdds = Number(rawData.drawOdds) || Number(rawData.hDraw) || 0;
-          const aOdds = Number(rawData.awayOdds) || Number(rawData.aWin) || 0;
-          const dc = deriveDoubleChance(hOdds, dOdds, aOdds);
-          if (dc.dc1X) rawData.dc1X = String(dc.dc1X);
-          if (dc.dc12) rawData.dc12 = String(dc.dc12);
-          if (dc.dcX2) rawData.dcX2 = String(dc.dcX2);
+          // Derive Double Chance strictly from real bookmaker 1X2 odds (never percentage fields)
+          const rawHOdds = Number(rawData.homeOdds) || 0;
+          const rawDOdds = Number(rawData.drawOdds) || 0;
+          const rawAOdds = Number(rawData.awayOdds) || 0;
+          if (rawHOdds > 1.01 && rawDOdds > 1.01 && rawAOdds > 1.01) {
+            const dc = deriveDoubleChance(rawHOdds, rawDOdds, rawAOdds);
+            if (dc.dc1X) rawData.dc1X = String(dc.dc1X);
+            if (dc.dc12) rawData.dc12 = String(dc.dc12);
+            if (dc.dcX2) rawData.dcX2 = String(dc.dcX2);
+          }
 
           // Derive Over/Under where missing
           const o25Odds = Number(rawData.o25Odds) || 0;
