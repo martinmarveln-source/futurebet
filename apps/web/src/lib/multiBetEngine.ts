@@ -1664,6 +1664,14 @@ function toPresetLeg(m: any, c: MarketCandidate, matchName: string, league: stri
   };
 }
 
+function normalizeCrossSlipMarketKey(market: string): string {
+  const m = String(market || "").trim().toLowerCase();
+  if (m === "o/u 1.5" || m === "over/under 1.5") return "over 1.5";
+  if (m === "o/u 2.5" || m === "over/under 2.5") return "over 2.5";
+  if (m === "o/u 3.5" || m === "over/under 3.5") return "over 3.5";
+  return m;
+}
+
 export function buildSlip(
   availableMatches: any[],
   targetMinOdds: number,
@@ -1689,7 +1697,7 @@ export function buildSlip(
     }
     if (globalMatchMarketsMap) {
       const mSet = globalMatchMarketsMap.get(matchKey) || new Set<string>();
-      mSet.add(market);
+      mSet.add(normalizeCrossSlipMarketKey(market));
       globalMatchMarketsMap.set(matchKey, mSet);
     }
   };
@@ -1763,7 +1771,12 @@ export function buildSlip(
 
       if (usedMatches.has(matchKey)) continue;
       if (globalUsageMap && (globalUsageMap.get(matchKey) || 0) >= opts.maxUsageAllowed) continue;
-      if (globalMatchMarketsMap && globalMatchMarketsMap.get(matchKey)?.has(c.market)) continue;
+      if (
+        globalMatchMarketsMap &&
+        globalMatchMarketsMap.get(matchKey)?.has(normalizeCrossSlipMarketKey(c.market))
+      ) {
+        continue;
+      }
 
       const leagueCount = usedLeagues.get(league) || 0;
       if (leagueCount >= opts.maxLeagueCap) continue;
@@ -1976,6 +1989,7 @@ export interface RegenerateSlipParams {
   availableMatches: any[];
   presetSpec: SlipPresetSpec;
   existingStake?: number;
+  globalMatchMarketsMap?: Map<string, Set<string>>;
 }
 
 export interface RegenerateSlipResult {
@@ -1998,6 +2012,7 @@ export function regenerateSlipKeepingLegs(params: RegenerateSlipParams): Regener
     availableMatches,
     presetSpec,
     existingStake,
+    globalMatchMarketsMap,
   } = params;
 
   const justExcludedKeys = new Set(excludedMatches.map(normalizeExcludedKey).filter(Boolean));
@@ -2138,12 +2153,23 @@ export function regenerateSlipKeepingLegs(params: RegenerateSlipParams): Regener
         const matchName = String(m.match || `${m.homeTeam} vs ${m.awayTeam}`);
         const matchKey = normalizeExcludedKey(matchName);
         if (!matchKey || usedMatchKeys.has(matchKey)) continue;
+        if (
+          globalMatchMarketsMap &&
+          globalMatchMarketsMap.get(matchKey)?.has(normalizeCrossSlipMarketKey(c.market))
+        ) {
+          continue;
+        }
 
         const league = String(m.fullLeague || m.league || "League");
         const lgCount = usedLeagues.get(league) || 0;
         if (lgCount >= opts.maxLeagueCap) continue;
 
         usedMatchKeys.add(matchKey);
+        if (globalMatchMarketsMap) {
+          const s = globalMatchMarketsMap.get(matchKey) || new Set<string>();
+          s.add(normalizeCrossSlipMarketKey(c.market));
+          globalMatchMarketsMap.set(matchKey, s);
+        }
         usedLeagues.set(league, lgCount + 1);
         const leg = toPresetLeg(m, c, matchName, league);
         if (!leg.odds || leg.odds <= 1) {

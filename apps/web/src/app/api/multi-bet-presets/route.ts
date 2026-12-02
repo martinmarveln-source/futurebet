@@ -784,10 +784,50 @@ export async function GET(req: Request) {
 
     // ==================================================================
     // SECTION B: STANDARD ODDS TIERS (2+, 3+, 5+, 10+)
-    // Uses standardUsageMap to eliminate cross-slip contamination
+    // Uses standardUsageMap + standardMarketsMap to eliminate cross-slip contamination
     // ==================================================================
     const standardUsageMap = new Map<string, number>();
     const standardMarketsMap = new Map<string, Set<string>>();
+
+    // Seed usage/markets from any already-persisted/admin-trimmed sibling slips for this scope/date
+    const siblingStandardIds = ["banker_2x", "value_3x", "multi_5x", "mega_10x"].map(
+      (id) => `${id}_${scope}_${todayISO}`
+    );
+    const seedSiblingLegs = (legs: PresetLeg[]) => {
+      for (const leg of legs) {
+        const mk = normalizeExcludedKey(leg.match);
+        const mkt = String(leg.selectedMarket || "").trim().toLowerCase();
+        if (!mk || !mkt) continue;
+        const normMkt =
+          mkt === "o/u 1.5" || mkt === "over/under 1.5"
+            ? "over 1.5"
+            : mkt === "o/u 2.5" || mkt === "over/under 2.5"
+            ? "over 2.5"
+            : mkt === "o/u 3.5" || mkt === "over/under 3.5"
+            ? "over 3.5"
+            : mkt;
+        standardUsageMap.set(mk, (standardUsageMap.get(mk) || 0) + 1);
+        const s = standardMarketsMap.get(mk) || new Set<string>();
+        s.add(normMkt);
+        standardMarketsMap.set(mk, s);
+      }
+    };
+    for (const sidKey of siblingStandardIds) {
+      const cachedTrim = adminTrimmedCache.get(sidKey);
+      if (cachedTrim?.matches?.length) seedSiblingLegs(cachedTrim.matches);
+    }
+    if (process.env.DATABASE_URL) {
+      try {
+        const trimmedRows = await sql`
+          SELECT matches FROM curated_multi_bet_history
+          WHERE id = ANY(${siblingStandardIds}) AND admin_trimmed = true;
+        `;
+        for (const r of trimmedRows || []) {
+          const parsed = Array.isArray(r.matches) ? r.matches : JSON.parse(r.matches || "[]");
+          if (Array.isArray(parsed)) seedSiblingLegs(parsed);
+        }
+      } catch (e) {}
+    }
 
     const pool2x = filterPoolByExcluded(activePool, `banker_2x_${scope}_${todayISO}`, excludedMap);
     const legs2x = buildSlip(pool2x, 2.0, 2.45, ["safe"], 2, 3, 2, undefined, standardUsageMap, 2, standardMarketsMap);
@@ -796,19 +836,19 @@ export async function GET(req: Request) {
     const conf2x = legs2x.length > 0 ? Math.round(legs2x.reduce((acc, l) => acc + l.confidence, 0) / legs2x.length) : 84;
 
     const pool3x = filterPoolByExcluded(activePool, `value_3x_${scope}_${todayISO}`, excludedMap);
-    const legs3x = buildSlip(pool3x, 3.0, 3.85, ["safe", "medium"], 3, 4, 2, undefined, standardUsageMap, 2, standardMarketsMap);
+    const legs3x = buildSlip(pool3x, 3.0, 3.85, ["safe", "medium"], 3, 5, 2, undefined, standardUsageMap, 2, standardMarketsMap);
     const odds3x = Number(legs3x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
     const stake3x = getTieredStakeForOdds(odds3x);
     const conf3x = legs3x.length > 0 ? Math.round(legs3x.reduce((acc, l) => acc + l.confidence, 0) / legs3x.length) : 74;
 
     const pool5x = filterPoolByExcluded(activePool, `multi_5x_${scope}_${todayISO}`, excludedMap);
-    const legs5x = buildSlip(pool5x, 5.0, 6.75, ["safe", "medium", "aggressive"], 4, 6, 2, undefined, standardUsageMap, 2, standardMarketsMap);
+    const legs5x = buildSlip(pool5x, 5.0, 6.75, ["safe", "medium", "aggressive"], 4, 7, 2, undefined, standardUsageMap, 2, standardMarketsMap);
     const odds5x = Number(legs5x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
     const stake5x = getTieredStakeForOdds(odds5x);
     const conf5x = legs5x.length > 0 ? Math.round(legs5x.reduce((acc, l) => acc + l.confidence, 0) / legs5x.length) : 58;
 
     const pool10x = filterPoolByExcluded(activePool, `mega_10x_${scope}_${todayISO}`, excludedMap);
-    const legs10x = buildSlip(pool10x, 10.0, 14.50, ["safe", "medium", "aggressive"], 6, 8, 2, undefined, standardUsageMap, 2, standardMarketsMap);
+    const legs10x = buildSlip(pool10x, 10.0, 14.50, ["safe", "medium", "aggressive"], 6, 10, 2, undefined, standardUsageMap, 2, standardMarketsMap);
     const odds10x = Number(legs10x.reduce((acc, leg) => acc * leg.odds, 1.0).toFixed(2));
     const stake10x = getTieredStakeForOdds(odds10x);
     const conf10x = legs10x.length > 0 ? Math.round(legs10x.reduce((acc, l) => acc + l.confidence, 0) / legs10x.length) : 45;
@@ -1289,6 +1329,50 @@ export async function POST(req: Request) {
       };
       const slipPool = poolByKey[presetSpec.poolKey] || pools.todayMatches;
 
+      const siblingMarketsMap = new Map<string, Set<string>>();
+      const addSiblingLegs = (legs: PresetLeg[]) => {
+        for (const leg of legs) {
+          const mk = normalizeExcludedKey(leg.match);
+          const mkt = String(leg.selectedMarket || "").trim().toLowerCase();
+          if (!mk || !mkt) continue;
+          const normMkt =
+            mkt === "o/u 1.5" || mkt === "over/under 1.5"
+              ? "over 1.5"
+              : mkt === "o/u 2.5" || mkt === "over/under 2.5"
+              ? "over 2.5"
+              : mkt === "o/u 3.5" || mkt === "over/under 3.5"
+              ? "over 3.5"
+              : mkt;
+          const s = siblingMarketsMap.get(mk) || new Set<string>();
+          s.add(normMkt);
+          siblingMarketsMap.set(mk, s);
+        }
+      };
+      const cachedScopeBundle = livePresetsCache.get(effectiveScope);
+      if (cachedScopeBundle?.slips) {
+        for (const s of cachedScopeBundle.slips) {
+          const sRecId = `${s.id}_${effectiveScope}_${s.id === "longshot_1000x" ? cachedScopeBundle.mondayISO : cachedScopeBundle.todayISO}`;
+          if (sRecId !== sid && Array.isArray(s.matches)) addSiblingLegs(s.matches);
+        }
+      }
+      if (process.env.DATABASE_URL) {
+        try {
+          const todayLagos = getLagosDateISO(0);
+          const siblingIds = ["banker_2x", "value_3x", "multi_5x", "mega_10x"]
+            .map((id) => `${id}_${effectiveScope}_${todayLagos}`)
+            .filter((id) => id !== sid);
+          if (siblingIds.length > 0) {
+            const sibRows = await sql`
+              SELECT matches FROM curated_multi_bet_history WHERE id = ANY(${siblingIds});
+            `;
+            for (const r of sibRows || []) {
+              const parsed = Array.isArray(r.matches) ? r.matches : JSON.parse(r.matches || "[]");
+              if (Array.isArray(parsed)) addSiblingLegs(parsed);
+            }
+          }
+        } catch (e) {}
+      }
+
       const regenerated = regenerateSlipKeepingLegs({
         originalLegs,
         excludedMatches: excludedNames,
@@ -1296,6 +1380,7 @@ export async function POST(req: Request) {
         availableMatches: slipPool,
         presetSpec,
         existingStake: slipRow?.stake ?? stake,
+        globalMatchMarketsMap: siblingMarketsMap,
       });
 
       if (regenerated.matches.length === 0) {

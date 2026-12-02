@@ -314,4 +314,103 @@ describe("Airtight Double Chance & Over 1.5 Engine", () => {
     assert.equal(combo.isSafeAirtight, true);
     assert.ok(combo.calibratedProb >= 62);
   });
+
+  it("never reuses the same match with the same market across slips or during 1-for-1 regeneration", async () => {
+    const { regenerateSlipKeepingLegs, normalizeExcludedKey } = await import("@/lib/multiBetEngine.ts");
+    const m1 = {
+      id: "m1",
+      match: "Brentford - Arsenal",
+      home: "Brentford",
+      away: "Arsenal",
+      league: "Premier League",
+      country: "England",
+      homeWin: 20,
+      draw: 24,
+      awayWin: 56,
+      hppg: 1.2,
+      appg: 2.1,
+      hgs: 1.3,
+      hgc: 1.5,
+      ags: 2.0,
+      agc: 0.9,
+      avg: 2.85,
+      hfts: 20,
+      afts: 15,
+      hWin: 30,
+      hDraw: 25,
+      hLost: 45,
+      aWin: 60,
+      aDraw: 25,
+      aLost: 15,
+      homeOdds: 4.5,
+      drawOdds: 3.7,
+      awayOdds: 1.75,
+      dcX2: 1.22,
+      o15Odds: 1.24,
+      u15Odds: 3.9,
+      homeTeamStats: { GP_HOME: 12, O15_HOME: 85 },
+      awayTeamStats: { GP_AWAY: 12, O15_AWAY: 84 },
+    };
+    const m2 = {
+      id: "m2",
+      match: "Liverpool - Sunderland",
+      home: "Liverpool",
+      away: "Sunderland",
+      league: "Premier League",
+      country: "England",
+      homeWin: 68,
+      draw: 20,
+      awayWin: 12,
+      hppg: 2.4,
+      appg: 0.9,
+      hgs: 2.2,
+      hgc: 0.7,
+      ags: 0.8,
+      agc: 1.9,
+      avg: 2.9,
+      hfts: 12,
+      afts: 30,
+      hWin: 72,
+      hDraw: 18,
+      hLost: 10,
+      homeOdds: 1.38,
+      drawOdds: 4.9,
+      awayOdds: 7.8,
+      dc1X: 1.16,
+      o15Odds: 1.21,
+      u15Odds: 4.2,
+      homeTeamStats: { GP_HOME: 12, O15_HOME: 88 },
+      awayTeamStats: { GP_AWAY: 12, O15_AWAY: 80 },
+    };
+
+    const usageMap = new Map<string, number>();
+    const marketsMap = new Map<string, Set<string>>();
+    const spec2x = resolveSlipPresetSpec("banker_2x", "today");
+    const spec3x = resolveSlipPresetSpec("value_3x", "today");
+
+    const legs2x = buildSlip([m1, m2], spec2x.targetMinOdds, spec2x.targetMaxOdds, spec2x.preferredRisks, spec2x.minLegs, spec2x.maxLegs, spec2x.maxPerLeague, undefined, usageMap, 2, marketsMap);
+    const legs3x = buildSlip([m1, m2], spec3x.targetMinOdds, spec3x.targetMaxOdds, spec3x.preferredRisks, spec3x.minLegs, spec3x.maxLegs, spec3x.maxPerLeague, undefined, usageMap, 2, marketsMap);
+
+    const seenPairs = new Set<string>();
+    for (const l of [...legs2x, ...legs3x]) {
+      const key = `${normalizeExcludedKey(l.match)}::${l.selectedMarket.toLowerCase()}`;
+      assert.equal(seenPairs.has(key), false, `Duplicate match+market across slips: ${key}`);
+      seenPairs.add(key);
+    }
+
+    const regen = regenerateSlipKeepingLegs({
+      originalLegs: [
+        { match: "Liverpool - Sunderland", league: "Premier League", country: "England", date: "2026-12-02", time: "20:00", selectedMarket: "1X2", selectedOption: "Home", odds: 1.38, confidence: 80, reason: "test" },
+      ],
+      excludedMatches: ["Liverpool - Sunderland"],
+      allExcludedKeys: new Set(),
+      availableMatches: [m1, m2],
+      presetSpec: spec3x,
+      globalMatchMarketsMap: marketsMap,
+    });
+    for (const r of regen.matches) {
+      const key = `${normalizeExcludedKey(r.match)}::${r.selectedMarket.toLowerCase()}`;
+      assert.equal(seenPairs.has(key), false, `Regenerated leg duplicated sibling slip match+market: ${key}`);
+    }
+  });
 });
