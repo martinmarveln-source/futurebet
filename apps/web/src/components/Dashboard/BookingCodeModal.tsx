@@ -23,7 +23,7 @@ import {
   Settings,
 } from "lucide-react";
 import { toast } from "sonner";
-import { formatSlipMarketLabel, formatSlipLeague } from "@/utils/matchUtils";
+import { formatSlipMarketLabel, formatSlipLeague, formatBotConverterLine } from "@/utils/matchUtils";
 
 function cn(...c) {
   return c.filter(Boolean).join(" ");
@@ -199,8 +199,34 @@ export default function BookingCodeModal({
     }
   };
 
+  const getBotConverterText = () => {
+    if (bookingData?.botConverterText) return bookingData.botConverterText;
+    const list = bookingData?.matches || matches || [];
+    if (list.length > 0) {
+      return list
+        .map((m) => formatBotConverterLine(m.match, m.selectedMarket, m.selectedOption))
+        .join("\n");
+    }
+    return bookingData?.shareText || "";
+  };
+
+  const handleCopyBotPicks = async () => {
+    const textToCopy = getBotConverterText();
+    if (!textToCopy) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setCopied(true);
+      toast.success("Bot picks copied to clipboard!", {
+        description: "Paste directly into @ConvertBetBot on Telegram.",
+      });
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      toast.error("Failed to copy picks text");
+    }
+  };
+
   const handleOpenConverter = () => {
-    const textToCopy = bookingData?.botConverterText || bookingData?.shareText;
+    const textToCopy = getBotConverterText();
     if (textToCopy) {
       navigator.clipboard?.writeText?.(textToCopy);
     }
@@ -444,7 +470,14 @@ export default function BookingCodeModal({
                       </div>
                       <div className="flex items-start gap-2">
                         <span className="w-4 h-4 rounded-full bg-sky-500/20 text-sky-400 flex items-center justify-center text-[10px] font-black shrink-0 mt-0.5">2</span>
-                        <span>Paste the copied picks into the message box</span>
+                        <div className="space-y-1.5 flex-1">
+                          <span>Paste the copied picks into the message box</span>
+                          <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800/80 font-mono text-[10px] text-slate-300 space-y-0.5">
+                            <div className="text-slate-400">e.g:</div>
+                            <div>Man Utd vs Chelsea - home win or draw</div>
+                            <div>Arsenal - Barcelona over 2.5</div>
+                          </div>
+                        </div>
                       </div>
                       <div className="flex items-start gap-2">
                         <span className="w-4 h-4 rounded-full bg-sky-500/20 text-sky-400 flex items-center justify-center text-[10px] font-black shrink-0 mt-0.5">3</span>
@@ -549,10 +582,10 @@ export default function BookingCodeModal({
                 </button>
               ) : (
                 <button
-                  onClick={handleCopyFastSlip}
+                  onClick={handleCopyBotPicks}
                   disabled={loading}
                   className="py-3 px-3 rounded-xl text-xs font-black bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 flex items-center justify-center gap-1.5 transition-all active:scale-[0.98]"
-                  title="Copy picks as text"
+                  title="Copy @ConvertBetBot picks text"
                 >
                   {copied ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
                   {copied ? "Picks Copied!" : "Copy Picks Text"}

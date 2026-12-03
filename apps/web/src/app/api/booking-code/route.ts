@@ -10,6 +10,7 @@ import {
   type CuratedUserTier,
 } from "@/lib/multiBetEngine";
 import { normalizePickDescriptor } from "@/utils/pickEngine";
+import { formatSlipMarketLabel, formatBotConverterLine } from "@/utils/matchUtils";
 
 interface MatchItem {
   match: string;
@@ -170,17 +171,35 @@ function autoHealMatch(m: any, idx: number, searchUrlFn: (t: string) => string):
       } else if (lower.includes("draw") || lower === "x") {
         selectedMarket = "1X2";
         selectedOption = "Draw";
-      } else if (lower.includes("under 3.5")) {
+      } else if (lower.includes("under 4.5") || lower.includes("un4.5")) {
+        selectedMarket = "Under 4.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("over 4.5") || lower.includes("ov4.5")) {
+        selectedMarket = "Over 4.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("under 3.5") || lower.includes("un3.5")) {
         selectedMarket = "Under 3.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("over 3.5") || lower.includes("ov3.5")) {
+        selectedMarket = "Over 3.5";
         selectedOption = "Yes";
       } else if (lower.includes("under 2.5") || lower.includes("un2.5")) {
         selectedMarket = "Under 2.5";
         selectedOption = "Yes";
-      } else if (lower.includes("over 1.5")) {
+      } else if (lower.includes("over 1.5") || lower.includes("ov1.5")) {
         selectedMarket = "Over 1.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("under 1.5") || lower.includes("un1.5")) {
+        selectedMarket = "Under 1.5";
         selectedOption = "Yes";
       } else if (lower.includes("over 2.5") || lower.includes("ov2.5")) {
         selectedMarket = "Over 2.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("under 0.5")) {
+        selectedMarket = "Under 0.5";
+        selectedOption = "Yes";
+      } else if (lower.includes("over 0.5")) {
+        selectedMarket = "Over 0.5";
         selectedOption = "Yes";
       } else if (lower.includes("gg") || lower.includes("btts")) {
         selectedMarket = "BTTS";
@@ -188,13 +207,13 @@ function autoHealMatch(m: any, idx: number, searchUrlFn: (t: string) => string):
       } else if (lower.includes("ng")) {
         selectedMarket = "BTTS";
         selectedOption = "No";
-      } else if (lower.includes("1x")) {
+      } else if (lower.includes("1x") || lower.includes("home or draw") || lower.includes("home win or draw")) {
         selectedMarket = "Double Chance";
         selectedOption = "Home or Draw";
-      } else if (lower.includes("x2")) {
+      } else if (lower.includes("x2") || lower.includes("draw or away") || lower.includes("away or draw") || lower.includes("away win or draw")) {
         selectedMarket = "Double Chance";
         selectedOption = "Draw or Away";
-      } else if (lower.includes("12")) {
+      } else if (lower.includes("12") || lower.includes("home or away")) {
         selectedMarket = "Double Chance";
         selectedOption = "Home or Away";
       } else {
@@ -296,7 +315,8 @@ async function tryMintRealBookingCode(
         else outcome = "12";
       } else if (mkt.includes("over") || mkt.includes("under") || mkt.includes("o/u") || mkt.includes("goal") || opt.includes("over") || opt.includes("under")) {
         market = "Over/Under";
-        outcome = (opt.includes("under") || mkt.includes("under")) ? "Under" : "Over";
+        const canonicalLabel = formatSlipMarketLabel(m.selectedMarket, m.selectedOption).toLowerCase();
+        outcome = (canonicalLabel.startsWith("under") || opt.includes("under") || mkt.includes("under") || (mkt.includes("over") && opt === "no")) ? "Under" : "Over";
         const lineMatch = combined.match(/(\d+\.\d+)/);
         line = lineMatch ? lineMatch[1] : "2.5";
       } else if (mkt.includes("btts") || mkt.includes("both") || mkt.includes("gg") || opt === "gg" || opt === "ng") {
@@ -698,60 +718,12 @@ export async function POST(req: Request) {
     ].join("\n");
 
     // Strict clean format for Telegram Bet Converter Bots (NO headers, NO emojis, NO URLs)
+    // Uses formatBotConverterLine -> formatSlipMarketLabel so the copied market is always
+    // identical to the market selected/displayed in the slip UI.
     const botConverterText = isVerifiedNative
       ? `${config.name} ${displayCode}`
       : validMatches
-          .map((m) => {
-            // Strip league/country parentheticals like "(England - Championship)" so bot fuzzy match succeeds
-            const matchName = (m.match || "")
-              .replace(/\s*\([^)]*\)/g, "")
-              .replace(/\s+-\s+/, " vs ")
-              .replace(/\s+v\s+/i, " vs ")
-              .trim();
-
-            const mkt = (m.selectedMarket || "").toLowerCase();
-            const opt = (m.selectedOption || "").toLowerCase();
-            const combined = `${mkt} ${opt}`;
-
-            let pick = "home win";
-            const isComboBet = mkt.includes("combo") || /\band\b|&|\+/.test(opt) || /\band\b|&|\+/.test(mkt);
-            const comboLineMatch = combined.match(/(\d+\.\d+)/);
-            const comboLine = comboLineMatch ? comboLineMatch[1] : (combined.includes("1.5") ? "1.5" : combined.includes("3.5") ? "3.5" : "2.5");
-            const comboGoalDir = combined.includes("under") ? "under" : "over";
-
-            if (isComboBet) {
-              if (combined.includes("gg") || combined.includes("gh") || combined.includes("btts") || combined.includes("both")) {
-                pick = `both teams to score and ${comboGoalDir} ${comboLine}`;
-              } else if (combined.includes("1x") || combined.includes("home or draw") || combined.includes("home win or draw")) {
-                pick = `home win or draw and ${comboGoalDir} ${comboLine}`;
-              } else if (combined.includes("x2") || combined.includes("draw or away") || combined.includes("away or draw") || combined.includes("away win or draw")) {
-                pick = `away win or draw and ${comboGoalDir} ${comboLine}`;
-              } else if (combined.includes("12") || combined.includes("home or away")) {
-                pick = `home win or away win and ${comboGoalDir} ${comboLine}`;
-              } else if (combined.includes("away") || /\b2\b/.test(opt)) {
-                pick = `away win and ${comboGoalDir} ${comboLine}`;
-              } else {
-                pick = `home win and ${comboGoalDir} ${comboLine}`;
-              }
-            } else if (mkt.includes("double") || mkt === "dc" || opt.includes("1x") || opt.includes("x2") || opt === "12" || opt.includes("home or draw") || opt.includes("draw or away") || opt.includes("home or away")) {
-              if (opt.includes("home or draw") || opt.includes("home win or draw") || opt.includes("1x") || opt === "1") pick = "home win or draw";
-              else if (opt.includes("draw or away") || opt.includes("away win or draw") || opt.includes("x2") || opt === "2") pick = "away win or draw";
-              else pick = "home win or away win";
-            } else if (mkt.includes("over") || mkt.includes("under") || mkt.includes("o/u") || mkt.includes("goal") || opt.includes("over") || opt.includes("under")) {
-              const dir = (opt.includes("under") || mkt.includes("under")) ? "under" : "over";
-              const lineMatch = combined.match(/(\d+\.\d+)/);
-              const line = lineMatch ? lineMatch[1] : "2.5";
-              pick = `${dir} ${line}`;
-            } else if (mkt.includes("btts") || mkt.includes("both") || mkt.includes("gg") || opt === "gg" || opt === "ng") {
-              pick = opt.includes("no") || opt.includes("ng") ? "no goal" : "both teams to score";
-            } else {
-              if (opt.includes("home") || opt === "1") pick = "home win";
-              else if (opt.includes("away") || opt === "2") pick = "away win";
-              else pick = "draw";
-            }
-
-            return `${matchName} - ${pick}`;
-          })
+          .map((m) => formatBotConverterLine(m.match, m.selectedMarket, m.selectedOption))
           .join("\n");
 
     const payload = {

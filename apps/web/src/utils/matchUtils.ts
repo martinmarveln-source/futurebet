@@ -959,9 +959,9 @@ export function formatSlipMarketLabel(selectedMarket = "", selectedOption = "") 
   if (combined.includes("draw") && !combined.includes("double chance") && !combined.includes("or draw")) return "Draw";
 
   // Double Chance
-  if (combined.includes("home or draw") || combined.includes("1x")) return "1X";
-  if (combined.includes("home or away") || combined.includes("12") || combined.includes("1 2")) return "12";
-  if (combined.includes("draw or away") || combined.includes("x2") || combined.includes("x 2")) return "X2";
+  if (combined.includes("home or draw") || combined.includes("home win or draw") || combined.includes("1x")) return "1X";
+  if (combined.includes("home or away") || combined.includes("home win or away") || combined.includes("12") || combined.includes("1 2")) return "12";
+  if (combined.includes("draw or away") || combined.includes("away or draw") || combined.includes("away win or draw") || combined.includes("x2") || combined.includes("x 2")) return "X2";
 
   // Both Teams To Score (BTTS)
   if (combined.includes("btts") || combined.includes("both teams to score") || combined.includes("gg") || combined.includes("ng")) {
@@ -993,6 +993,12 @@ export function formatSlipMarketLabel(selectedMarket = "", selectedOption = "") 
     if (combined.includes("over") || combined.includes("yes") || combined.includes("ov45")) return "Over 4.5";
   }
 
+  // Over / Under 0.5
+  if (combined.includes("0.5") || combined.includes("05")) {
+    if (combined.includes("under") || combined.includes("no") || combined.includes("un05")) return "Under 0.5";
+    if (combined.includes("over") || combined.includes("yes") || combined.includes("ov05")) return "Over 0.5";
+  }
+
   // Correct Score
   if (m.toLowerCase().includes("correct score") || m.toLowerCase() === "cs") {
     return `CS ${o}`;
@@ -1006,6 +1012,70 @@ export function formatSlipMarketLabel(selectedMarket = "", selectedOption = "") 
   }
 
   return m || "Pick";
+}
+
+/**
+ * Converts the canonical slip market label (from formatSlipMarketLabel) into
+ * the exact plain-text pick format expected by @ConvertBetBot on Telegram.
+ * Using formatSlipMarketLabel as the source of truth guarantees the market
+ * displayed in the slip UI is identical to the market copied to clipboard.
+ */
+export function formatBotConverterPick(selectedMarket = "", selectedOption = "") {
+  const label = formatSlipMarketLabel(selectedMarket, selectedOption);
+  const lower = label.toLowerCase().trim();
+
+  // Combo bets (e.g. "GG & Over 2.5", "1X & Over 1.5", "X2 & Under 3.5", "Home & Over 1.5")
+  if (lower.includes("&")) {
+    const parts = lower.split("&").map((p) => p.trim());
+    const left = parts[0] || "";
+    const right = parts[1] || "";
+    const goalMatch = right.match(/(over|under)\s+(\d+\.\d+)/);
+    const goalText = goalMatch ? `${goalMatch[1]} ${goalMatch[2]}` : right;
+
+    if (left === "gg" || left.includes("btts")) return `both teams to score and ${goalText}`;
+    if (left === "1x") return `home win or draw and ${goalText}`;
+    if (left === "x2") return `away win or draw and ${goalText}`;
+    if (left === "12") return `home win or away win and ${goalText}`;
+    if (left === "home") return `home win and ${goalText}`;
+    if (left === "away") return `away win and ${goalText}`;
+    if (left === "draw") return `draw and ${goalText}`;
+    return `${left} and ${goalText}`.trim();
+  }
+
+  // 1X2
+  if (lower === "home") return "home win";
+  if (lower === "away") return "away win";
+  if (lower === "draw") return "draw";
+
+  // Double Chance
+  if (lower === "1x") return "home win or draw";
+  if (lower === "x2") return "away win or draw";
+  if (lower === "12") return "home win or away win";
+
+  // Both Teams to Score
+  if (lower === "gg") return "both teams to score";
+  if (lower === "ng") return "no goal";
+
+  // Over / Under (e.g. "over 2.5", "under 4.5")
+  const ouMatch = lower.match(/^(over|under)\s+(\d+\.\d+)$/);
+  if (ouMatch) return `${ouMatch[1]} ${ouMatch[2]}`;
+
+  return lower || "home win";
+}
+
+/**
+ * Formats a single match line for @ConvertBetBot, e.g.:
+ *   Man Utd vs Chelsea - home win or draw
+ *   Arsenal vs Barcelona - over 2.5
+ */
+export function formatBotConverterLine(matchName = "", selectedMarket = "", selectedOption = "") {
+  const cleanMatch = String(matchName || "")
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s+-\s+/, " vs ")
+    .replace(/\s+v\s+/i, " vs ")
+    .trim();
+  const pick = formatBotConverterPick(selectedMarket, selectedOption);
+  return `${cleanMatch} - ${pick}`;
 }
 
 /**
